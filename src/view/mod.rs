@@ -180,6 +180,9 @@ pub(crate) fn compare_values(a: &str, b: &str) -> Ordering {
 /// 注意不能用 `needle == needle.to_lowercase()` 判断"无大小写"：`café`
 /// 本身是小写，但它的 `É` 对手写 `CAFÉ` 要能匹配，所以必须检查每个字符
 /// 是否有大小写变体（`é` 的 `to_uppercase()` 是 `É`）。
+///
+/// **明确限制**：只做 `to_lowercase` 折叠，不做全量 Unicode case folding，
+/// 因此 `ß` 与 `SS` 不互认（`contains_ci("STRASSE", "straße") == false`）。
 pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -198,7 +201,9 @@ pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
 /// 该字符是否有大小写变体；CJK / 数字 / 标点返回 `false`。
 ///
 /// 用 iterator 比较而不是 `is_lowercase() || is_uppercase()`：后者漏掉
-/// titlecase（如 `ǅ`）和 `ß`（大写是 `SS`），且不分配。
+/// titlecase（如 `ǅ`），且不分配。`ß` 也会被识别为有变体（`to_uppercase()`
+/// 是 `SS`，长度不同），从而走折叠路径；但折叠本身只是 `to_lowercase`，
+/// 所以 `ß` 与 `SS` 不互认——这是刻意保留的已知限制。
 fn has_case_variants(c: char) -> bool {
     !c.to_lowercase().eq(std::iter::once(c)) || !c.to_uppercase().eq(std::iter::once(c))
 }
@@ -350,6 +355,16 @@ mod tests {
         assert!(contains_ci("ABC北京", "abc北京"));
         // 标题形字母（titlecase）也算有大小写变体。
         assert!(contains_ci("Ǆ", "ǅ") || contains_ci("ǆ", "ǅ"));
+    }
+
+    #[test]
+    fn contains_ci_does_not_do_full_case_folding() {
+        // 明确限制：只做 to_lowercase，不做 ß ↔ SS 的全量 case folding。
+        assert!(!contains_ci("STRASSE", "straße"));
+        assert!(!contains_ci("straße", "STRASSE"));
+        // 但 ß 自身不变，周围字母的大小写仍能匹配。
+        assert!(contains_ci("STRAßE", "straße"));
+        assert!(contains_ci("straße", "STRAßE"));
     }
 
     #[test]

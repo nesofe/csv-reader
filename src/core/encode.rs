@@ -1,6 +1,9 @@
 //! 文本编码：识别、显示名、按记录解码。
 //!
 //! 识别顺序：BOM → UTF-16 无 BOM 的零字节特征 → 合法 UTF-8 → GBK → Latin-1。
+//!
+//! 已知缺陷（暂不修）：无 BOM 且非 ASCII 为主的 UTF-16（例如纯中文、没有
+//! 分隔符/换行/数字可借零字节特征）可能被判成 GBK。
 //! Latin-1 用 windows-1252 解码（浏览器语义的 Latin-1 超集，能解出全部字节，
 //! 不会出现替换符）。GBK 解码器同时覆盖 GB18030 的四字节序列。
 
@@ -77,11 +80,18 @@ pub fn detect(bytes: &[u8]) -> Enc {
 
     let head = &bytes[..bytes.len().min(64 * 1024)];
 
-    let utf8_ok = is_utf8_prefix(head);
+    let (utf8_valid, utf8_invalid) = utf8_stats(head);
+    let utf8_ok = utf8_invalid == 0;
     if let Some(e) = utf16_hint(head, utf8_ok) {
         return e;
     }
     if utf8_ok {
+        return Enc::Utf8;
+    }
+    // 只有少数坏字节的 UTF-8 仍按 UTF-8 解码（lossy，坏字节显示成 �），
+    // 不能因为一个坏字节就把整表判成 Latin-1 导致中文全乱。
+    let total = utf8_valid + utf8_invalid;
+    if total > 0 && utf8_valid * 10 >= total * 9 {
         return Enc::Utf8;
     }
     if gbk_looks_valid(head) {
@@ -89,6 +99,36 @@ pub fn detect(bytes: &[u8]) -> Enc {
     } else {
         Enc::Latin1
     }
+}
+
+/// 统计前缀里合法 / 非法 UTF-8 字节数；结尾被截断的多字节字符算合法。
+fn utf8_stats(head: &[u8]) -> (usize, usize) {
+    let mut pos = 0usize;
+    let mut valid = 0usize;
+    let mut invalid = 0usize;
+    while pos < head.len() {
+        match std::str::from_utf8(&head[pos..]) {
+            Ok(_) => {
+                valid += head.len() - pos;
+                break;
+            }
+            Err(e) => {
+                valid += e.valid_up_to();
+                match e.error_len() {
+                    Some(n) => {
+                        invalid += n;
+                        pos += e.valid_up_to() + n;
+                    }
+                    None => {
+                        // 取样在字符中间截断，余下字节不当作错误。
+                        valid += head.len() - (pos + e.valid_up_to());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (valid, invalid)
 }
 
 /// 无 BOM 的 UTF-16 靠“一半字节恒为零”判断：ASCII 字符的高字节为零。
@@ -130,14 +170,6 @@ fn utf16_hint(head: &[u8], utf8_ok: bool) -> Option<Enc> {
         return Some(Enc::Utf16Be);
     }
     None
-}
-
-/// 判断前缀是不是“合法 UTF-8 或只在结尾被截断的合法前缀”。
-fn is_utf8_prefix(head: &[u8]) -> bool {
-    match std::str::from_utf8(head) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
-    }
 }
 
 /// GBK 解码整段无替换符才算 GBK；截断取样的最后一个多字节字符不算错误。

@@ -22,7 +22,7 @@ mod workbook;
 
 pub use encode::Enc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenError {
     NotFound(String),
     PermissionDenied(String),
@@ -72,11 +72,16 @@ pub struct SheetMeta {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanState {
     Idle,
-    Scanning { done: usize, total: usize },
+    Scanning {
+        done: usize,
+        total: usize,
+    },
     Cancelled,
+    /// 后台解析失败。错误的主路径是这里，`scan_error()` 只是便捷访问器。
+    Failed(OpenError),
 }
 
 enum TextSource {
@@ -104,11 +109,7 @@ pub struct Doc {
 
 impl Doc {
     pub fn open(path: &Path) -> Result<Doc, OpenError> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ext = effective_extension(path);
 
         match ext.as_str() {
             "csv" | "tsv" | "txt" => Self::open_delimited(path, ext == "tsv"),
@@ -129,11 +130,21 @@ impl Doc {
             }
             _ => OpenError::Internal(e.to_string()),
         })?;
-        let file_size = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let meta = f
+            .metadata()
+            .map_err(|e| OpenError::Internal(format!("读取文件信息失败：{e}")))?;
+        if !meta.is_file() {
+            return Err(OpenError::NotFound(format!(
+                "{}（这不是一个普通文件，可能是目录或设备）",
+                path.display()
+            )));
+        }
+        let file_size = meta.len();
         if file_size == 0 {
             return Err(OpenError::Corrupt("文件为空，没有任何内容可显示".into()));
         }
-        let mmap = unsafe { Mmap::map(&f) }.map_err(|e| OpenError::Internal(e.to_string()))?;
+        let mmap = unsafe { Mmap::map(&f) }
+            .map_err(|e| OpenError::Internal(format!("无法映射文件：{e}")))?;
 
         let enc = encode::detect(&mmap);
         let text = if enc.is_utf16() {
@@ -141,8 +152,6 @@ impl Doc {
         } else {
             TextSource::Mapped
         };
-        let text_is_utf8 = matches!(&text, TextSource::Owned(_));
-
         let (delim, scan) = {
             let bytes: &[u8] = match &text {
                 TextSource::Mapped => &mmap[..],
@@ -151,8 +160,7 @@ impl Doc {
             let delim = if force_tab {
                 '\t'
             } else {
-                let head = text::head_string(enc, text_is_utf8, bytes);
-                text::detect_delimiter(&head)
+                text::detect_delimiter(bytes)
             };
             let scan = text::scan_records(bytes, delim as u8);
             (delim, scan)
@@ -190,6 +198,12 @@ impl Doc {
             }
             _ => OpenError::Internal(e.to_string()),
         })?;
+        if !meta.is_file() {
+            return Err(OpenError::NotFound(format!(
+                "{}（这不是一个普通文件，可能是目录或设备）",
+                path.display()
+            )));
+        }
         if meta.len() == 0 {
             return Err(OpenError::Corrupt("文件为空，没有任何内容可显示".into()));
         }
@@ -199,6 +213,7 @@ impl Doc {
             matches!(ext.as_str(), "xls" | "ods") || meta.len() > workbook::READ_ONLY_BYTES;
         let shared = Arc::new(workbook::WbShared {
             cancel: std::sync::atomic::AtomicBool::new(false),
+            sheet_metas: std::sync::OnceLock::new(),
             data: Mutex::new(workbook::WbData {
                 scanning: true,
                 read_only,
@@ -270,6 +285,11 @@ impl Doc {
     }
 
     pub fn sheets(&self) -> &[SheetMeta] {
+        if let Some(wb) = &self.workbook {
+            if let Some(metas) = wb.sheet_metas.get() {
+                return metas.as_slice();
+            }
+        }
         &self.sheets
     }
 
@@ -352,6 +372,11 @@ impl Doc {
                 "Excel 工作簿的编码由文件格式决定，不能手动切换".into(),
             ));
         }
+        if self.map.is_none() && !self.enc.is_utf16() {
+            return Err(CoreError::Internal(
+                "文件当前未映射，请先 remap() 再切换编码".into(),
+            ));
+        }
         self.enc = enc;
         self.reflow();
         Ok(())
@@ -387,6 +412,85 @@ impl Doc {
         Ok(())
     }
 
+    /// 释放 mmap（Windows 上必须，否则 rename 覆盖原文件会失败）。
+    ///
+    /// 普通编码（UTF-8/GBK/Latin-1）会把当前字节复制到堆上，`page()` 在
+    /// unmap 后仍可读；只读大文件不复制，以省内存。offsets / nrows / ncols
+    /// 全部保留，不会重新解析。
+    pub fn unmap(&mut self) {
+        if self.workbook.is_some() {
+            return;
+        }
+        if self.map.is_none() {
+            return;
+        }
+        if self.enc.is_utf16() {
+            // UTF-16 的 text 本来就是解码后的堆内存，直接丢 mmap。
+            self.map = None;
+            return;
+        }
+        if self.read_only {
+            // 只读文件没有写回路径，不必为它复制一份可能很大的数据。
+            self.map = None;
+            return;
+        }
+        if let Some(map) = self.map.take() {
+            self.text = TextSource::Owned(map.to_vec());
+        }
+    }
+
+    /// 重新映射原文件，不重新解析（xlsx 不二次解析；CSV 只有检测到文件
+    /// 字节确实变了才重扫 offsets，避免保存后显示旧数据）。
+    pub fn remap(&mut self) {
+        let _ = self.try_remap();
+    }
+
+    /// 带错误返回的 remap，供 save 路径报告「重新打开失败」。
+    pub fn try_remap(&mut self) -> Result<(), OpenError> {
+        if self.workbook.is_some() || self.map.is_some() {
+            return Ok(());
+        }
+        let f = File::open(&self.path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => OpenError::NotFound(self.path.display().to_string()),
+            std::io::ErrorKind::PermissionDenied => {
+                OpenError::PermissionDenied(self.path.display().to_string())
+            }
+            _ => OpenError::Internal(e.to_string()),
+        })?;
+        let mmap = unsafe { Mmap::map(&f) }.map_err(|e| OpenError::Internal(e.to_string()))?;
+        let new_size = mmap.len() as u64;
+
+        if self.enc.is_utf16() {
+            let new_text = encode::decode_utf16_to_utf8(self.enc, &mmap);
+            let changed = !matches!(&self.text, TextSource::Owned(old) if old == &new_text);
+            self.text = TextSource::Owned(new_text);
+            self.map = Some(mmap);
+            self.file_size = new_size;
+            if changed {
+                self.rescan();
+            }
+        } else {
+            let changed =
+                !matches!(&self.text, TextSource::Owned(old) if old.as_slice() == &mmap[..]);
+            self.text = TextSource::Mapped;
+            self.map = Some(mmap);
+            self.file_size = new_size;
+            if changed {
+                self.rescan();
+            }
+        }
+        Ok(())
+    }
+
+    fn rescan(&mut self) {
+        let scan = text::scan_records(self.text_bytes(), self.delim as u8);
+        self.offsets = scan.offsets;
+        self.nrows = scan.nrows;
+        self.ncols = scan.max_fields;
+        self.read_only =
+            self.nrows > workbook::READ_ONLY_ROWS || self.file_size > workbook::READ_ONLY_BYTES;
+    }
+
     pub fn read_only(&self) -> bool {
         if let Some(wb) = &self.workbook {
             return workbook::lock(wb).read_only;
@@ -397,6 +501,9 @@ impl Doc {
     pub fn scan(&self) -> ScanState {
         if let Some(wb) = &self.workbook {
             let d = workbook::lock(wb);
+            if let Some(err) = &d.error {
+                return ScanState::Failed(err.clone());
+            }
             if d.cancelled {
                 return ScanState::Cancelled;
             }
@@ -416,21 +523,54 @@ impl Doc {
         }
     }
 
-    /// 后台解析失败时的中文原因（REQ-024）；成功或仍在解析时为 None。
+    /// 后台解析失败时的中文原因（REQ-024）。主路径是 `scan() == Failed`；
+    /// 这里只是给 UI 拼提示文案用的便捷访问器。
     pub fn scan_error(&self) -> Option<String> {
+        match self.scan() {
+            ScanState::Failed(e) => Some(e.to_string()),
+            _ => None,
+        }
+    }
+
+    /// 整表常驻内存等非阻塞软警告（例如 20 万行 xlsx）。
+    pub fn scan_warning(&self) -> Option<String> {
         self.workbook
             .as_ref()
-            .and_then(|wb| workbook::lock(wb).error.clone())
+            .and_then(|wb| workbook::lock(wb).warning.clone())
     }
 
     pub fn is_ready(&self) -> bool {
         !matches!(self.scan(), ScanState::Scanning { .. })
     }
 
-    /// CLI 用：阻塞到后台解析结束。UI 不要调，UI 每帧看 `scan()`。
-    pub fn wait_ready(&self) {
-        while matches!(self.scan(), ScanState::Scanning { .. }) {
-            std::thread::sleep(std::time::Duration::from_millis(2));
+    /// CLI 用：阻塞到后台解析结束。失败返回 Err，不允许把「空表」当成功。
+    /// 带超时兜底，后台线程若异常卡死不会让 CLI 永久挂起。
+    pub fn wait_ready(&self) -> Result<(), OpenError> {
+        let start = std::time::Instant::now();
+        loop {
+            match self.scan() {
+                ScanState::Idle => return Ok(()),
+                ScanState::Failed(err) => return Err(err),
+                ScanState::Cancelled => {
+                    return Err(OpenError::Internal("解析已取消，没有可显示的数据".into()))
+                }
+                ScanState::Scanning { .. } => {
+                    if start.elapsed() > std::time::Duration::from_secs(120) {
+                        self.cancel_scan();
+                        if let Some(wb) = &self.workbook {
+                            let mut d = workbook::lock(wb);
+                            d.error = Some(OpenError::Internal(
+                                "解析超时（超过 120 秒），后台线程可能已异常退出".into(),
+                            ));
+                            d.scanning = false;
+                        }
+                        return Err(OpenError::Internal(
+                            "解析超时（超过 120 秒），后台线程可能已异常退出".into(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
         }
     }
 
@@ -440,6 +580,10 @@ impl Doc {
             return workbook::page(wb, self.active_sheet, start, len);
         }
 
+        if matches!(self.text, TextSource::Mapped) && self.map.is_none() {
+            // unmap() 后、remap() 前不提供数据；offsets 仍保留，行数不变。
+            return Vec::new();
+        }
         let bytes = self.text_bytes();
         let total = self.nrows;
         if start >= total {
@@ -459,6 +603,9 @@ impl Doc {
             return workbook::cell_raw(wb, self.active_sheet, row, col);
         }
 
+        if matches!(self.text, TextSource::Mapped) && self.map.is_none() {
+            return None;
+        }
         let bytes = self.text_bytes();
         if row >= self.nrows {
             return None;
@@ -496,14 +643,43 @@ impl Drop for Doc {
     }
 }
 
-/// 兼容旧接口：从一段字节里猜分隔符（按 UTF-8 解码）。
+/// 兼容旧接口：从一段字节里猜分隔符（多记录投票）。
 pub fn detect_delimiter(bytes: &[u8]) -> char {
-    text::detect_delimiter(&text::head_string(Enc::Utf8, false, bytes))
+    text::detect_delimiter(bytes)
 }
 
 /// 兼容旧接口：切分一行。现在按 REQ-033 的引号语义处理字段内换行。
 pub fn split_row(s: &str, delim: char) -> Vec<String> {
     text::split_record(s, delim)
+}
+
+/// 去掉 `.bak-YYYYMMDD-HHMMSS` 再取扩展名（REQ-063：备份必须能打开）。
+fn effective_extension(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let base = strip_backup_suffix(name).unwrap_or(name);
+    Path::new(base)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn strip_backup_suffix(name: &str) -> Option<&str> {
+    let idx = name.rfind(".bak-")?;
+    let ts = &name[idx + 5..];
+    let bytes = ts.as_bytes();
+    if bytes.len() == 15
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'-'
+        && bytes[9..].iter().all(u8::is_ascii_digit)
+    {
+        Some(&name[..idx])
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -686,6 +862,81 @@ mod tests {
     }
 
     #[test]
+    fn mostly_utf8_with_one_bad_byte_stays_utf8() {
+        // "编号,城<FF>市"：只有一个坏字节，不能整表判成 Latin-1。
+        let (_t, d) = open(
+            "bad_utf8.csv",
+            b"\xe7\xbc\x96\xe5\x8f\xb7,\xe5\x9f\x8e\xff\xe5\xb8\x82\n1,2\n",
+        );
+        assert_eq!(d.encoding(), "UTF-8");
+        let first = &d.page(0, 1)[0][0];
+        assert!(first.starts_with("编号"), "首格应仍可读：{first:?}");
+        assert_eq!(d.page(1, 1)[0][1], "2");
+    }
+
+    #[test]
+    fn directory_path_reports_human_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "csv-reader-dir-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let fake = dir.join("dir.csv");
+        fs::create_dir_all(&fake).unwrap();
+        match Doc::open(&fake) {
+            Err(e @ OpenError::NotFound(_)) => {
+                let msg = e.to_string();
+                assert!(msg.contains("目录"), "文案应说明是目录：{msg}");
+            }
+            other => panic!("目录应返回 NotFound，实际 ok={}", other.is_ok()),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_name_opens_with_original_extension() {
+        let (_t, p) = Temp::write("data.csv.bak-20261208-161548", b"a,b\n1,2\n");
+        let d = Doc::open(&p).unwrap();
+        assert_eq!(d.row_count(), 2);
+        assert_eq!(d.page(1, 1)[0][1], "2");
+    }
+
+    #[test]
+    fn unmap_write_remap_keeps_offsets_and_content() {
+        let (t, p) = Temp::write("save.csv", b"a,b\n\"x\ny\",2\n3,4\n");
+        let mut d = Doc::open(&p).unwrap();
+        let before: Vec<Vec<String>> = d.page(0, 3);
+        let rows_before = d.row_count();
+
+        d.unmap();
+        assert_eq!(d.row_count(), rows_before, "unmap 不能丢行数");
+
+        // 模拟写回：临时文件写同样的字节，再 rename 覆盖原文件。
+        // Windows 上如果 mmap 未释放，这一步会 ERROR_ACCESS_DENIED。
+        let tmp = p.with_extension("tmp-save");
+        fs::write(&tmp, b"a,b\n\"x\ny\",2\n3,4\n").unwrap();
+        fs::rename(&tmp, &p).expect("unmap 后 rename 必须成功");
+
+        d.remap();
+        assert_eq!(d.row_count(), rows_before);
+        assert_eq!(d.page(0, 3), before, "remap 后内容必须与 unmap 前一致");
+        drop(t);
+    }
+
+    #[test]
+    fn remap_after_content_change_rescans() {
+        let (t, p) = Temp::write("edit.csv", b"a,b\n1,2\n");
+        let mut d = Doc::open(&p).unwrap();
+        d.unmap();
+        let tmp = p.with_extension("tmp-edit");
+        fs::write(&tmp, b"a,b\n9,8\n").unwrap();
+        fs::rename(&tmp, &p).unwrap();
+        d.remap();
+        assert_eq!(d.page(1, 1)[0], vec!["9".to_string(), "8".into()]);
+        drop(t);
+    }
+
+    #[test]
     fn set_delimiter_resplits() {
         let (_t, mut d) = open("d.csv", b"a,b;c\n1,2;3\n");
         assert_eq!(d.delimiter(), Some(','));
@@ -747,10 +998,10 @@ mod tests {
             t0.elapsed() < std::time::Duration::from_secs(2),
             "open() 不能等整表解析"
         );
-        d.wait_ready();
+        d.wait_ready().unwrap();
         assert!(d.scan_error().is_none(), "{:?}", d.scan_error());
         assert_eq!(d.sheet_names(), vec!["第一页", "第二页"]);
-        assert!(d.sheets()[0].name == "sample.xlsx");
+        assert_eq!(d.sheets()[0].name, "第一页");
         assert_eq!(d.row_count(), 2);
         assert_eq!(d.col_count(), 3);
         assert_eq!(
@@ -800,8 +1051,11 @@ mod tests {
         }
         let d = Doc::open(&path).unwrap();
         d.cancel_scan();
-        d.wait_ready();
-        assert!(matches!(d.scan(), ScanState::Idle | ScanState::Cancelled));
+        let _ = d.wait_ready();
+        assert!(matches!(
+            d.scan(),
+            ScanState::Idle | ScanState::Cancelled | ScanState::Failed(_)
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -3,8 +3,6 @@
 //! 记录边界是 REQ-033 的关键：引号内的 `\n` / `\r` 不是记录边界。
 //! `Doc` 的 `offsets` 存的是**记录**起点（按字节），不是物理行起点。
 
-use crate::core::encode::{decode_record, Enc};
-
 /// 一条记录的扫描结果。
 pub struct RecordScan {
     /// 每条记录的起始字节偏移（含末尾空记录，最后一个换行后不再压入新记录）。
@@ -36,7 +34,12 @@ pub fn scan_records(bytes: &[u8], delim: u8) -> RecordScan {
     let mut fields = 1usize;
     let mut at_field_start = true;
     let mut in_quotes = false;
-    let mut i = 0usize;
+    // UTF-8 BOM 不是字段内容；跳过它，第一格开头的引号才算引用。
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -108,7 +111,10 @@ pub fn scan_records(bytes: &[u8], delim: u8) -> RecordScan {
     // 末尾空行不显示成多余行（REQ-021）。只从尾部删，中间空行保留。
     let mut nrows = offsets.len();
     while nrows > 0 {
-        let start = offsets[nrows - 1] as usize;
+        let mut start = offsets[nrows - 1] as usize;
+        if start == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            start = 3;
+        }
         let end = if nrows < offsets.len() {
             offsets[nrows] as usize
         } else {
@@ -172,52 +178,187 @@ pub fn split_record(s: &str, delim: char) -> Vec<String> {
     out
 }
 
-/// 取文件开头一段解码后的文本，用于分隔符识别。
-pub fn head_string(enc: Enc, text_is_utf8: bool, bytes: &[u8]) -> String {
-    let end = bytes.len().min(64 * 1024);
-    let part = &bytes[..end];
-    if text_is_utf8 {
-        String::from_utf8_lossy(part).into_owned()
+/// 统计前 `max_records` 条记录各自的字段数（引用内的分隔符不算）。
+/// `include_partial` 表示 `bytes` 是完整文件，EOF 处的最后一条记录也要算。
+pub fn field_counts(
+    bytes: &[u8],
+    delim: u8,
+    max_records: usize,
+    include_partial: bool,
+) -> Vec<usize> {
+    let mut counts = Vec::new();
+    if bytes.is_empty() || max_records == 0 {
+        return counts;
+    }
+    let mut i = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
     } else {
-        decode_record(enc, part).into_owned()
+        0
+    };
+    let mut fields = 1usize;
+    let mut at_field_start = true;
+    let mut in_quotes = false;
+    let mut record_bytes = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            record_bytes += 1;
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    record_bytes += 1;
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+                at_field_start = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' if at_field_start => {
+                in_quotes = true;
+                at_field_start = false;
+                record_bytes += 1;
+                i += 1;
+            }
+            _ if b == delim => {
+                fields += 1;
+                at_field_start = true;
+                record_bytes += 1;
+                i += 1;
+            }
+            b'\n' => {
+                if record_bytes > 0 {
+                    counts.push(fields);
+                    if counts.len() >= max_records {
+                        return counts;
+                    }
+                }
+                fields = 1;
+                at_field_start = true;
+                record_bytes = 0;
+                i += 1;
+            }
+            b'\r' => {
+                if record_bytes > 0 {
+                    counts.push(fields);
+                    if counts.len() >= max_records {
+                        return counts;
+                    }
+                }
+                fields = 1;
+                at_field_start = true;
+                record_bytes = 0;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+            }
+            _ => {
+                at_field_start = false;
+                record_bytes += 1;
+                i += 1;
+            }
+        }
+    }
+
+    if include_partial && record_bytes > 0 && counts.len() < max_records {
+        counts.push(fields);
+    }
+    counts
+}
+
+#[derive(Clone, Copy)]
+struct Vote {
+    mode: usize,
+    mode_freq: usize,
+    total_delims: usize,
+    n: usize,
+    presence: usize,
+    all_single: bool,
+}
+
+fn vote_stats(counts: &[usize]) -> Vote {
+    if counts.is_empty() {
+        return Vote {
+            mode: 0,
+            mode_freq: 0,
+            total_delims: 0,
+            n: 0,
+            presence: 0,
+            all_single: true,
+        };
+    }
+    let mut mode = 0usize;
+    let mut mode_freq = 0usize;
+    for &c in counts {
+        let freq = counts.iter().filter(|&&x| x == c).count();
+        // 频率相同取字段数更小的：把偶发出现的分隔符当成噪声。
+        if freq > mode_freq || (freq == mode_freq && c < mode) {
+            mode = c;
+            mode_freq = freq;
+        }
+    }
+    Vote {
+        mode,
+        mode_freq,
+        total_delims: counts.iter().map(|&c| c.saturating_sub(1)).sum(),
+        n: counts.len(),
+        presence: counts.iter().filter(|&&c| c > 1).count(),
+        all_single: counts.iter().all(|&c| c == 1),
     }
 }
 
-/// 识别 `,` `;` Tab `|`，引用内的分隔符不计数；平票时优先逗号。
-pub fn detect_delimiter(text: &str) -> char {
+/// 识别 `,` `;` Tab `|`：比较前若干条记录的字段数一致性，而不是只看首行。
+///
+/// - 有候选能把记录稳定切成多列 → 选一致性最高、列数最多的；
+/// - 都只能切出单列 → 按 `, ; Tab |` 顺序选一个不误切任何记录的（平票优先逗号）；
+/// - 全都不干净 → 退回逗号。
+pub fn detect_delimiter(bytes: &[u8]) -> char {
     const CANDS: [char; 4] = [',', ';', '\t', '|'];
+    const SAMPLE: usize = 256 * 1024;
+    const MAX_RECORDS: usize = 200;
 
-    let mut counts = [0usize; 4];
-    let mut in_quotes = false;
-    let mut chars = text.chars().peekable();
+    let end = bytes.len().min(SAMPLE);
+    let sample = &bytes[..end];
+    let full = end == bytes.len();
 
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            if in_quotes && chars.peek() == Some(&'"') {
-                chars.next();
-            } else {
-                in_quotes = !in_quotes;
-            }
+    let stats: Vec<Vote> = CANDS
+        .iter()
+        .map(|d| vote_stats(&field_counts(sample, *d as u8, MAX_RECORDS, full)))
+        .collect();
+
+    let mut best: Option<usize> = None;
+    for (k, st) in stats.iter().enumerate() {
+        // 偶尔出现的分隔符（如某格内容里带一个逗号）不算真分隔符；
+        // 但多数记录都出现、只是列数不齐的（脏数据），仍认定为该分隔符。
+        let real = st.mode > 1 || st.presence * 2 > st.n;
+        if !real {
             continue;
         }
-        if in_quotes {
-            continue;
-        }
-        if c == '\n' || c == '\r' {
-            break;
-        }
-        for (k, d) in CANDS.iter().enumerate() {
-            if c == *d {
-                counts[k] += 1;
+        let better = match best {
+            None => true,
+            Some(b) => {
+                let cur = &stats[b];
+                (st.mode_freq, st.mode, st.total_delims)
+                    > (cur.mode_freq, cur.mode, cur.total_delims)
             }
+        };
+        if better {
+            best = Some(k);
         }
+    }
+    if let Some(k) = best {
+        return CANDS[k];
     }
 
-    let mut best = (',', 0usize);
-    for (k, &d) in CANDS.iter().enumerate() {
-        if counts[k] > best.1 {
-            best = (d, counts[k]);
+    for (k, st) in stats.iter().enumerate() {
+        if st.all_single {
+            return CANDS[k];
         }
     }
-    best.0
+    ','
 }

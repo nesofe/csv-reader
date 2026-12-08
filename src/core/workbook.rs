@@ -4,19 +4,25 @@
 //! `csv-reader-scan` 线程里。`Doc::open()` 立即返回，UI 通过 `scan()` 看进度，
 //! `cancel_scan()` 置取消位。
 //!
+//! 已知缺陷（暂不修）：合并单元格只显示左上角值，尚未实现「合并 N 格」标注
+//! （REQ-080 后半）。
+//!
 //! 进度口径：
 //! * xlsx：todo/done 按“行”（各 sheet `<dimension>` 行数之和）；
 //! * xls / ods：calamine 只能整表读，按“sheet 个数”推进。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use calamine::{
     open_workbook_auto, Data, DataRef, ExcelDateTime, Range, Reader, SheetType, Sheets, Xlsx,
 };
+
+use crate::core::{OpenError, SheetMeta};
 
 /// xls / ods 一律只读（REQ-070）；50MB 只读阈值（REQ-065）。
 pub(crate) const READ_ONLY_BYTES: u64 = 50 * 1024 * 1024;
@@ -24,6 +30,8 @@ pub(crate) const READ_ONLY_ROWS: usize = 200_000;
 
 pub(crate) struct WbShared {
     pub cancel: AtomicBool,
+    /// 后台线程一拿到 sheet 名就写入，让 `Doc::sheets()` 在就绪后直接返回真实名。
+    pub sheet_metas: OnceLock<Vec<SheetMeta>>,
     pub data: Mutex<WbData>,
 }
 
@@ -35,8 +43,10 @@ pub(crate) struct WbData {
     pub total: usize,
     pub scanning: bool,
     pub cancelled: bool,
-    pub error: Option<String>,
+    pub error: Option<OpenError>,
     pub read_only: bool,
+    /// 非阻塞的软警告（例如整表常驻内存）。
+    pub warning: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -140,7 +150,16 @@ pub(crate) fn spawn(path: PathBuf, ext: String, size: u64, shared: Arc<WbShared>
     let result = std::thread::Builder::new()
         .name("csv-reader-scan".into())
         .spawn(move || {
-            let outcome = parse(&path, &ext, size, &thread_shared);
+            // 后台 panic 不能把 scanning 永远留在 true，否则 wait_ready 会挂死。
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                parse(&path, &ext, size, &thread_shared)
+            }))
+            .unwrap_or_else(|_| {
+                Err(WbError::Message(OpenError::Internal(
+                    "后台解析线程异常退出（可能内存不足）。请重试或换一个文件".into(),
+                )))
+            });
+
             let mut d = lock(&thread_shared);
             d.scanning = false;
             // xlsx 的行数只有解析完才知道；20 万行阈值在这里补判（REQ-065）。
@@ -150,6 +169,11 @@ pub(crate) fn spawn(path: PathBuf, ext: String, size: u64, shared: Arc<WbShared>
                 || total_rows > READ_ONLY_ROWS
             {
                 d.read_only = true;
+            }
+            if ext == "xlsx" && total_rows > 100_000 {
+                d.warning = Some(format!(
+                    "工作簿较大（约 {total_rows} 行），已整表载入内存，可能占用较多内存"
+                ));
             }
             match outcome {
                 Ok(()) => {
@@ -162,8 +186,8 @@ pub(crate) fn spawn(path: PathBuf, ext: String, size: u64, shared: Arc<WbShared>
                 Err(WbError::Cancelled) => {
                     d.cancelled = true;
                 }
-                Err(WbError::Message(msg)) => {
-                    d.error = Some(msg);
+                Err(WbError::Message(err)) => {
+                    d.error = Some(err);
                     d.cancelled = false;
                 }
             }
@@ -172,13 +196,13 @@ pub(crate) fn spawn(path: PathBuf, ext: String, size: u64, shared: Arc<WbShared>
     if let Err(e) = result {
         let mut d = lock(&shared);
         d.scanning = false;
-        d.error = Some(format!("无法启动后台解析线程：{e}"));
+        d.error = Some(OpenError::Internal(format!("无法启动后台解析线程：{e}")));
     }
 }
 
 enum WbError {
     Cancelled,
-    Message(String),
+    Message(OpenError),
 }
 
 fn parse(path: &Path, ext: &str, size: u64, shared: &WbShared) -> Result<(), WbError> {
@@ -193,10 +217,17 @@ fn parse(path: &Path, ext: &str, size: u64, shared: &WbShared) -> Result<(), WbE
         .map(|s| s.name.clone())
         .collect();
     if names.is_empty() {
-        return Err(WbError::Message(
+        return Err(WbError::Message(OpenError::Corrupt(
             "工作簿里没有可显示的工作表（可能只有图表页）".into(),
-        ));
+        )));
     }
+
+    let _ = shared.sheet_metas.set(
+        names
+            .iter()
+            .map(|name| SheetMeta { name: name.clone() })
+            .collect(),
+    );
 
     {
         let mut d = lock(shared);
@@ -209,25 +240,31 @@ fn parse(path: &Path, ext: &str, size: u64, shared: &WbShared) -> Result<(), WbE
         Sheets::Xlsx(x) => parse_xlsx(x, &names, shared),
         Sheets::Xls(x) => parse_full(x, &names, "xls", shared),
         Sheets::Ods(x) => parse_full(x, &names, "ods", shared),
-        Sheets::Xlsb(_) => Err(WbError::Message(
+        Sheets::Xlsb(_) => Err(WbError::Message(OpenError::Unsupported(
             "暂不支持 .xlsb 格式，请另存为 .xlsx 后再打开".into(),
-        )),
+        ))),
     }
 }
 
-fn map_open_error(path: &Path, ext: &str, e: &calamine::Error) -> String {
+fn map_open_error(path: &Path, ext: &str, e: &calamine::Error) -> OpenError {
     use calamine::Error as E;
     match e {
         E::Io(io) => match io.kind() {
-            std::io::ErrorKind::NotFound => format!("找不到文件：{}", path.display()),
-            std::io::ErrorKind::PermissionDenied => format!(
-                "没有权限读取：{}，请检查文件是否被其他程序占用",
-                path.display()
-            ),
-            _ => format!("无法读取 .{ext} 文件：{io}。请确认文件未被 Excel 占用、格式完整"),
+            std::io::ErrorKind::NotFound => OpenError::NotFound(path.display().to_string()),
+            std::io::ErrorKind::PermissionDenied => {
+                OpenError::PermissionDenied(path.display().to_string())
+            }
+            _ => OpenError::Corrupt(format!(
+                "无法读取 .{ext} 文件。请确认文件未被 Excel 占用、格式完整"
+            )),
         },
-        E::Msg(m) => format!("无法识别该文件格式（.{ext}）：{m}"),
-        _ => format!("文件可能已损坏，无法解析 .{ext}：{e}"),
+        E::Msg(m) => OpenError::Corrupt(format!(
+            "无法识别该文件格式（.{ext}）：{m}。请确认扩展名与实际格式一致"
+        )),
+        E::Xlsx(_) | E::Xls(_) | E::Ods(_) => OpenError::Corrupt(format!(
+            ".{ext} 文件结构不完整或不是有效的 Excel 文件。请用 Excel 打开确认后另存为 .{ext}"
+        )),
+        _ => OpenError::Corrupt(format!("无法解析 .{ext} 文件，文件可能已损坏或加密")),
     }
 }
 
@@ -337,10 +374,10 @@ where
         if shared.cancel.load(Ordering::Relaxed) {
             return Err(WbError::Cancelled);
         }
-        let range = wb.worksheet_range(name).map_err(|e| {
-            WbError::Message(format!(
-                "无法读取工作表「{name}」（.{label}）：{e:?}。文件可能已损坏"
-            ))
+        let range = wb.worksheet_range(name).map_err(|_| {
+            WbError::Message(OpenError::Corrupt(format!(
+                "读取工作表「{name}」（.{label}）失败，文件可能已损坏或不完整"
+            )))
         })?;
         let sheet = sheet_from_range(&range);
         let mut d = lock(shared);
@@ -351,8 +388,10 @@ where
     Ok(())
 }
 
-fn sheet_error(name: &str, e: &impl std::fmt::Debug) -> String {
-    format!("无法读取工作表「{name}」：{e:?}。文件可能已损坏")
+fn sheet_error(name: &str, _e: &impl std::fmt::Debug) -> OpenError {
+    OpenError::Corrupt(format!(
+        "读取工作表「{name}」失败，文件可能已损坏或不完整。请用 Excel 打开确认后另存"
+    ))
 }
 
 fn sheet_from_range(range: &Range<Data>) -> SheetData {

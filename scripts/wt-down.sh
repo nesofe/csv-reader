@@ -87,8 +87,10 @@ while IFS= read -r line; do
   esac
 done <<<"$PENDING"
 
-# assume-unchanged 的文件在 status 里永远看不见，本地改动会被一起删掉，同样要拦。
-ASSUMED="$(git -C "$TREE" ls-files -v | sed -n 's/^[a-z] /[assume-unchanged] /p')"
+# assume-unchanged / skip-worktree 的文件在 status 里永远看不见，本地改动会被一起删掉，同样要拦。
+ASSUMED="$(git -C "$TREE" ls-files -v | sed -n \
+  -e 's/^[a-z] /[assume-unchanged] /p' \
+  -e 's/^S /[skip-worktree] /p')"
 if [[ -n "$ASSUMED" ]]; then
   while IFS= read -r line; do
     [[ -n "$line" ]] && REFUSED+=("$line")

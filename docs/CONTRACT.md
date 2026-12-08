@@ -19,7 +19,8 @@ impl Doc {
     fn encoding(&self) -> &str;
     fn delimiter(&self) -> Option<char>;
     fn read_only(&self) -> bool;
-    fn scan(&self) -> ScanState;             // Idle / Scanning{done,total} / Cancelled
+    fn scan(&self) -> ScanState;             // Idle / Scanning{done,total} / Cancelled / Failed(OpenError)
+    fn wait_ready(&self) -> Result<(), OpenError>;   // 失败返回 Err，不是 void
     fn cancel_scan(&self);
     // Windows 写回必需：rename 不能覆盖仍被映射的文件
     fn unmap(&mut self);
@@ -33,6 +34,18 @@ impl Doc {
 2. **`page()` 与 `cell_raw()` 返回的是"显示值"与"存储值"两个不同东西。** 日期在 `page()` 里是 `2026-01-08`，在 `cell_raw()` 里是 `46030`。UI 的「查看原始值」开关只切这两个来源。
 3. **`scan()` 必须非阻塞。** UI 每帧读一次进度；`cancel_scan()` 之后 `page()` 必须返回已就绪的部分，不能 panic、不能返回半截乱码。
 
+
+### 1.0 后台解析失败必须是**状态**，不是旁路访问器
+
+xlsx / xls / ods 在后台线程解析，此时 `open()` 已经返回 Ok。如果失败只写进一个类似 `scan_error()` 的访问器，调用方会静默忽略——用户看到的是「空表」，而不是「文件坏了」。**这是撒谎，比崩溃更糟。**
+
+规则：
+
+- 失败表示为 `ScanState::Failed(OpenError)`。禁止用旁路访问器传错误。
+- `wait_ready() -> Result<(), OpenError>`，失败即 `Err`。
+- **CLI**：任何读取行数 / 列数 / sheet 的命令，必须先 `wait_ready()?`。否则输出 0 行 + 退出码 0，就是假数据。
+- **UI**：`scan() == Failed` 时显示中文错误，不渲染表格。
+- **判定**：损坏的 xlsx 用 `info` 打开**必须退出码 3**（REQ-091），不能是 0。
 
 ### 1.1 写回前必须 unmap（Windows 硬约束）
 

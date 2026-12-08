@@ -63,6 +63,18 @@ pub struct App {
     edit: edit::EditState,
     /// 上次设置的窗口标题，避免每帧重复发命令。
     last_title: String,
+    /// 关窗确认弹窗是否打开
+    close_confirm: bool,
+    /// 用户已确认关闭，别再次拦截
+    allow_close: bool,
+}
+
+/// 关窗弹窗的三个选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// 保存结果提示。`warnings` 非空时逐条显示，不允许只打日志。
@@ -168,6 +180,8 @@ impl Default for App {
             repaint_pending: false,
             edit: edit::EditState::new(0, 0),
             last_title: String::new(),
+            close_confirm: false,
+            allow_close: false,
         }
     }
 }
@@ -216,6 +230,8 @@ impl App {
         {
             self.goto.open();
         }
+        // 关窗拦截：有未保存改动时先取消关闭、弹三选一（REQ-062）
+        self.handle_close_request(ui.ctx());
         // 键盘交给 edit::EditState（Ctrl+S 也由它产出 Action，见 feed_key）
         self.handle_edit_keys(ui.ctx());
 
@@ -227,6 +243,7 @@ impl App {
         if self.goto.visible && !self.is_scan_failed() && !self.is_scanning() {
             self.goto_window(ui);
         }
+        self.close_confirm_window(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -242,6 +259,104 @@ impl App {
 
     fn is_scan_failed(&self) -> bool {
         matches!(self.doc.as_ref().map(Doc::scan), Some(ScanState::Failed(_)))
+    }
+
+    /// 有未保存的改动？包括「正在编辑、还没提交」的缓冲。
+    fn is_dirty(&self) -> bool {
+        if self
+            .session
+            .as_ref()
+            .map(|session| session.dirty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self.edit.is_editing() {
+            let (row, col) = self.edit.selection();
+            return self.edit.buffer() != self.cell_display_value(row, col);
+        }
+        false
+    }
+
+    /// 拦截窗口 ×：有改动就 `CancelClose` + 弹窗，没改动直接放行。
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.allow_close || self.close_confirm {
+            return;
+        }
+        let requested = ctx.input(|input| input.viewport().close_requested());
+        if !requested {
+            return;
+        }
+        if self.is_dirty() {
+            // 取消这次关闭，等用户在弹窗里选；选「保存/不保存」后由 resolve_close 发 Close
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_confirm = true;
+        } else {
+            self.allow_close = true;
+        }
+    }
+
+    /// 把正在编辑的缓冲提交掉（关窗保存 / 另存为前用）。
+    fn commit_pending_edit(&mut self) {
+        if !self.edit.is_editing() {
+            return;
+        }
+        let (row, col) = self.edit.selection();
+        let action = self.edit.select(row, col);
+        self.apply_edit_action(action);
+    }
+
+    /// 执行关窗弹窗的选择。
+    fn resolve_close(&mut self, choice: CloseChoice, ctx: &egui::Context) {
+        match choice {
+            CloseChoice::Save => {
+                self.commit_pending_edit();
+                self.save_now();
+                if !self.is_dirty() {
+                    self.allow_close = true;
+                    self.close_confirm = false;
+                    // 同一次关窗流程里直接发 Close，用户不用再点一次 ×
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                // 保存失败：留在窗口里，错误由底部提示条显示
+            }
+            CloseChoice::Discard => {
+                self.allow_close = true;
+                self.close_confirm = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            CloseChoice::Cancel => {
+                self.close_confirm = false;
+            }
+        }
+    }
+
+    fn close_confirm_window(&mut self, ui: &mut egui::Ui) {
+        if !self.close_confirm {
+            return;
+        }
+        let mut choice = None;
+        egui::Window::new("未保存的修改")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label("当前文件有未保存的修改，直接关闭会丢失。");
+                ui.horizontal(|ui| {
+                    if ui.button("保存并关闭").clicked() {
+                        choice = Some(CloseChoice::Save);
+                    }
+                    if ui.button("不保存").clicked() {
+                        choice = Some(CloseChoice::Discard);
+                    }
+                    if ui.button("取消").clicked() {
+                        choice = Some(CloseChoice::Cancel);
+                    }
+                });
+            });
+        if let Some(choice) = choice {
+            self.resolve_close(choice, ui.ctx());
+        }
     }
 
     /// 保存当前编辑会话：unmap → save → remap（Windows 上漏了 unmap 会「改了但存不上」）。
@@ -1119,6 +1234,30 @@ mod tests {
         texts.iter().any(|t| t == s)
     }
 
+    /// 发一个「窗口 ×」事件跑一帧（测关窗拦截）。
+    fn frame_with_close(app: &mut App) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            viewports,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.drop_without_applying_deltas();
+    }
+
     /// 发一个按键事件跑一帧（测 Ctrl+G 这类快捷键 gate）。
     fn frame_with_key(app: &mut App, key: egui::Key, modifiers: egui::Modifiers) {
         let ctx = egui::Context::default();
@@ -1449,6 +1588,90 @@ mod tests {
             0,
             "保存后追加缓冲应清空"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 关窗有改动时拦截并弹三选一() {
+        let path = temp_csv("close", "a,b\n1,2\n");
+
+        // 没有改动：直接放行
+        let mut clean = App::default();
+        clean.load(path.to_string_lossy().into_owned());
+        clean.header_row = true;
+        clean.refresh_edit_dimensions();
+        frame_with_close(&mut clean);
+        assert!(!clean.close_confirm, "无改动不该弹窗");
+        assert!(clean.allow_close, "无改动应放行关闭");
+
+        // 有已提交改动：CancelClose + 弹窗
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter);
+        assert!(app.is_dirty());
+        frame_with_close(&mut app);
+        assert!(app.close_confirm, "有改动应弹三选一");
+        assert!(!app.allow_close, "弹窗时不能放行关闭");
+
+        // 「保存并关闭」：先落盘，再放行
+        let ctx = egui::Context::default();
+        app.resolve_close(CloseChoice::Save, &ctx);
+        assert!(app.allow_close, "保存成功后应放行关闭");
+        assert!(!app.close_confirm);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("9,2"), "关窗保存应落盘：{text:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 关窗取消与不保存() {
+        let path = temp_csv("close2", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter);
+
+        let ctx = egui::Context::default();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        // 取消：窗口留下，不放行
+        app.close_confirm = true;
+        app.resolve_close(CloseChoice::Cancel, &ctx);
+        assert!(!app.close_confirm);
+        assert!(!app.allow_close);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // 不保存：放行关闭，文件一字节不动
+        app.close_confirm = true;
+        app.resolve_close(CloseChoice::Discard, &ctx);
+        assert!(app.allow_close);
+        assert!(!app.close_confirm);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 正在编辑的缓冲也算未保存() {
+        let path = temp_csv("close3", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert!(!app.is_dirty());
+
+        app.feed_key(edit::Key::F2); // 进入编辑但没改
+        assert!(!app.is_dirty(), "F2 后原值未变，不算脏");
+
+        app.feed_key(edit::Key::Char('x'));
+        assert!(app.is_dirty(), "编辑缓冲有改动应算未保存");
 
         let _ = std::fs::remove_file(&path);
     }

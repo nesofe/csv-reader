@@ -8,6 +8,11 @@ description = "Windows 单文件绿色 CSV/XLSX 表格阅读器"
 name = "csv-reader"
 path = "src/main.rs"
 
+[features]
+# 仅用于测试退出码 6：cargo build --features fault-injection
+# release 构建不启用，命令行传 --fault-inject=internal 会被当作未知参数返回 1（REQ-091 / AC-59b）
+fault-injection = []
+
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11"] }
 egui_extras = "0.38"

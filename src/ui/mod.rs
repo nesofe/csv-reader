@@ -70,6 +70,11 @@ enum ScanUi {
         total: usize,
     },
     Cancelled,
+    /// 后台解析失败：`open()` 是成功的，只有 `scan_error()` 有原因（REQ-024）。
+    Failed {
+        path: String,
+        error: String,
+    },
     Ready,
 }
 
@@ -106,6 +111,8 @@ impl App {
                 self.ext = ext;
                 self.table.reset(d.col_count());
                 self.table.freeze_first = self.prefs.freeze_first_col;
+                // 新文件从顶部开始，别沿用上一个文件的滚动位置
+                self.table.pending_row = Some(0);
                 self.goto.reset();
                 self.error = None;
                 self.cancel_requested = false;
@@ -152,21 +159,26 @@ impl App {
                     Some(d) => {
                         ui.label(d.path().display().to_string());
                         ui.separator();
-                        let rows = table::display_rows(d.row_count(), self.header_row);
-                        let rows_text = if self.header_row && d.row_count() > 0 {
-                            format!("{rows} 行数据（+1 行表头）")
+                        if let ScanState::Scanning { done, total } = d.scan() {
+                            // 后台解析期间 row_count() 还没定，不要显示误导性的 0 行
+                            ui.label(format!("解析中 {done} / {total}"));
                         } else {
-                            format!("{rows} 行")
-                        };
-                        ui.label(format!(
-                            "{} × {} 列 · {} · 打开 {:.0} ms",
-                            rows_text,
-                            d.col_count(),
-                            d.encoding(),
-                            self.open_ms
-                        ));
-                        if d.read_only() {
-                            ui.colored_label(WARN_COLOR, "只读");
+                            let rows = table::display_rows(d.row_count(), self.header_row);
+                            let rows_text = if self.header_row && d.row_count() > 0 {
+                                format!("{rows} 行数据（+1 行表头）")
+                            } else {
+                                format!("{rows} 行")
+                            };
+                            ui.label(format!(
+                                "{} × {} 列 · {} · 打开 {:.0} ms",
+                                rows_text,
+                                d.col_count(),
+                                d.encoding(),
+                                self.open_ms
+                            ));
+                            if d.read_only() {
+                                ui.colored_label(WARN_COLOR, "只读");
+                            }
                         }
                     }
                     None => {
@@ -214,14 +226,20 @@ impl App {
     fn central(&mut self, ui: &mut egui::Ui) {
         let scan = match self.doc.as_ref() {
             None => ScanUi::Blank,
-            Some(d) => match d.scan() {
-                ScanState::Scanning { done, total } => ScanUi::Scanning {
+            Some(d) => match d.scan_error() {
+                Some(error) => ScanUi::Failed {
                     path: d.path().display().to_string(),
-                    done,
-                    total,
+                    error,
                 },
-                ScanState::Cancelled => ScanUi::Cancelled,
-                ScanState::Idle => ScanUi::Ready,
+                None => match d.scan() {
+                    ScanState::Scanning { done, total } => ScanUi::Scanning {
+                        path: d.path().display().to_string(),
+                        done,
+                        total,
+                    },
+                    ScanState::Cancelled => ScanUi::Cancelled,
+                    ScanState::Idle => ScanUi::Ready,
+                },
             },
         };
 
@@ -260,6 +278,13 @@ impl App {
                 // core 那边已经放弃解析：不留半截数据
                 self.cancel_requested = true;
             }
+            ScanUi::Failed { path, error } => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(80.0);
+                    ui.colored_label(ERR_COLOR, format!("无法解析 {path}"));
+                    ui.colored_label(ERR_COLOR, error);
+                });
+            }
             ScanUi::Ready => self.draw_table(ui),
         }
 
@@ -279,8 +304,8 @@ impl App {
             return;
         }
         if table::display_rows(row_count, self.header_row) == 0 {
+            // 表头仍然要显示，只是没有数据行（REQ-021）
             ui.label("文件只有表头，没有数据行");
-            return;
         }
 
         let titles = self.column_titles();
@@ -330,9 +355,7 @@ impl App {
                         resp.request_focus();
                         self.goto.focus_row = false;
                     }
-                    if resp.lost_focus()
-                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
-                    {
+                    if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
                         jump_row = true;
                     }
                     if ui.button("跳到行").clicked() {
@@ -350,9 +373,7 @@ impl App {
                             .hint_text("例如 3 或 名称")
                             .desired_width(160.0),
                     );
-                    if resp.lost_focus()
-                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
-                    {
+                    if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
                         jump_col = true;
                     }
                     if ui.button("跳到列").clicked() {
@@ -468,6 +489,7 @@ mod tests {
         app.load(path.to_string_lossy().into_owned());
         assert!(app.doc.is_some(), "应该能打开临时 csv");
         assert!(app.error.is_none());
+        app.header_row = true;
         assert_eq!(app.column_titles(), vec!["名称", "价格"]);
 
         // 冻结首列、并打开跳转窗口，让这些绘制路径都真的跑一遍
@@ -484,6 +506,31 @@ mod tests {
     }
 
     #[test]
+    fn 后台解析失败要显示中文错误() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("csv-reader-f3-bad-{}.xlsx", std::process::id()));
+        // 有 ZIP 外壳但内部 XML 损坏：open() 成功，错误从 scan_error() 出来
+        std::fs::write(&path, b"PK\x03\x04garbage garbage!!PK\x05\x06").unwrap();
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        assert!(app.doc.is_some(), "open 应该成功返回");
+        app.doc.as_ref().unwrap().wait_ready();
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("无法解析")),
+            "界面应显示解析失败：{texts:?}"
+        );
+        assert!(
+            app.doc.as_ref().unwrap().scan_error().is_some(),
+            "core 应给出错误原因"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn 表头开关改变列名() {
         let path = temp_csv("head", "a,b\n1,2\n");
         let mut app = App::default();
@@ -492,6 +539,30 @@ mod tests {
         assert_eq!(app.column_titles(), vec!["a", "b"]);
         app.header_row = false;
         assert_eq!(app.column_titles(), vec!["列1", "列2"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 只有表头也显示表头() {
+        let path = temp_csv("header-only", "a,b,c\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        assert_eq!(
+            table::display_rows(app.doc.as_ref().unwrap().row_count(), true),
+            0,
+            "末尾换行不应产生数据行"
+        );
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        for expected in ["a", "b", "c"] {
+            assert!(has(&texts, expected), "表头 {expected} 应显示：{texts:?}");
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("没有数据行")),
+            "应提示无数据行：{texts:?}"
+        );
+
         let _ = std::fs::remove_file(&path);
     }
 

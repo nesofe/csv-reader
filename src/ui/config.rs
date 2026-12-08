@@ -51,10 +51,7 @@ impl Prefs {
             .iter()
             .map(|(ext, on)| format!("  \"header.{ext}\": {on}"))
             .collect();
-        parts.push(format!(
-            "  \"freeze_first_col\": {}",
-            self.freeze_first_col
-        ));
+        parts.push(format!("  \"freeze_first_col\": {}", self.freeze_first_col));
         format!("{{\n{}\n}}\n", parts.join(",\n"))
     }
 

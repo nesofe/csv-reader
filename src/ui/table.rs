@@ -7,9 +7,7 @@
 //!
 //! 与 egui 无关的几何/宽度计算都抽成自由函数并单测，见文末。
 
-use eframe::egui::{
-    self, Align, Color32, FontId, Painter, Rect, Sense, Stroke, pos2, vec2,
-};
+use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Painter, Rect, Sense, Stroke};
 use egui::text::LayoutJob;
 
 use crate::core::Doc;
@@ -98,10 +96,8 @@ impl TableView {
         if ncols == 0 {
             return;
         }
+        // rows 可以为 0（只有表头）：表头照画，表体为空（REQ-021）。
         let rows = display_rows(doc.row_count(), header_row);
-        if rows == 0 {
-            return;
-        }
         let header_off = doc_row_of(0, header_row);
 
         // 本帧使用一份宽度快照，避免绘制闭包里再借 &mut self。
@@ -117,8 +113,16 @@ impl TableView {
         let visuals = ui.visuals();
         let dark = visuals.dark_mode;
         let panel_fill = visuals.panel_fill;
-        let stripe = mix(panel_fill, if dark { Color32::WHITE } else { Color32::BLACK }, 0.045);
-        let header_bg = mix(panel_fill, if dark { Color32::WHITE } else { Color32::BLACK }, 0.10);
+        let stripe = mix(
+            panel_fill,
+            if dark { Color32::WHITE } else { Color32::BLACK },
+            0.045,
+        );
+        let header_bg = mix(
+            panel_fill,
+            if dark { Color32::WHITE } else { Color32::BLACK },
+            0.10,
+        );
         let text_color = visuals.text_color();
         let weak = visuals.weak_text_color();
         let line = visuals.widgets.noninteractive.bg_stroke.color;
@@ -200,8 +204,7 @@ impl TableView {
                 // 浮层：行号列（+ 冻结首列）。用不透明底色盖住滚过去的单元格。
                 let fz = Rect::from_min_size(pos2(origin.x + vx0, y), vec2(frozen_zone, ROW_H));
                 painter.rect_filled(fz, 0.0, bg);
-                let num_rect =
-                    Rect::from_min_size(pos2(origin.x + vx0, y), vec2(ROW_NUM_W, ROW_H));
+                let num_rect = Rect::from_min_size(pos2(origin.x + vx0, y), vec2(ROW_NUM_W, ROW_H));
                 paint_clipped_text(
                     painter,
                     num_rect,
@@ -315,11 +318,7 @@ impl TableView {
             Stroke::new(1.0, line),
         );
         // 底边最后画：否则会被冻结区的底色盖掉
-        painter.hline(
-            rect.x_range(),
-            rect.bottom() - 0.5,
-            Stroke::new(1.0, line),
-        );
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, line));
     }
 
     /// 列边界：拖动改宽度（REQ-041），双击按内容自适应。
@@ -357,7 +356,11 @@ impl TableView {
                 pos2(screen_x - 3.0, header_rect.top()),
                 pos2(screen_x + 3.0, header_rect.bottom()),
             );
-            let resp = ui.interact(hit, ui.scope_id().with(("col_edge", c)), Sense::click_and_drag());
+            let resp = ui.interact(
+                hit,
+                ui.scope_id().with(("col_edge", c)),
+                Sense::click_and_drag(),
+            );
             let hot = resp.hovered() || resp.dragged();
             if hot {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -384,9 +387,7 @@ impl TableView {
                     }
                 }
             }
-            if resp.drag_stopped()
-                && matches!(&self.drag, Some(d) if d.col == c)
-            {
+            if resp.drag_stopped() && matches!(&self.drag, Some(d) if d.col == c) {
                 self.drag = None;
             }
             if resp.double_clicked() {
@@ -562,10 +563,13 @@ fn paint_clipped_text(
     job.wrap.overflow_character = Some('…');
     job.halign = halign;
     let galley = painter.layout_job(job);
-    let pos = pos2(
-        rect.left() + CELL_PAD,
-        rect.center().y - galley.size().y * 0.5,
-    );
+    // 右对齐时 galley 的锚点在文本右端（见 epaint 的 halign 实现），
+    // 所以行号要贴单元格右边缘画，否则会跑到左边。
+    let x = match halign {
+        Align::Max => rect.right() - CELL_PAD,
+        _ => rect.left() + CELL_PAD,
+    };
+    let pos = pos2(x, rect.center().y - galley.size().y * 0.5);
     painter
         .with_clip_rect(rect.shrink2(vec2(CELL_PAD * 0.5, 1.0)))
         .galley(pos, galley, color);
@@ -661,7 +665,10 @@ mod tests {
         let measure = |s: &str| s.chars().count() as f32 * 7.0;
         let long = "y".repeat(1000);
         let w = autofit_width(measure, "", &[long], 40.0, 2000.0, 8.0);
-        assert!((w - (AUTOFIT_CHARS as f32 * 7.0 + 8.0)).abs() < 0.01, "w={w}");
+        assert!(
+            (w - (AUTOFIT_CHARS as f32 * 7.0 + 8.0)).abs() < 0.01,
+            "w={w}"
+        );
     }
 
     #[test]

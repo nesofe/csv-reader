@@ -9,6 +9,8 @@ use eframe::egui;
 mod cli;
 mod core;
 mod ui;
+mod view;
+mod edit;
 mod write;
 
 const CLI_COMMANDS: &[&str] = &[

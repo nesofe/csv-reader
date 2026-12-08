@@ -636,6 +636,62 @@ fn append_goes_after_last_content_and_ignores_trailing_blank_lines() {
 }
 
 #[test]
+fn appended_rows_are_visible_before_save_and_undo_removes_them() {
+    let tmp = Tmp::new("appended-view");
+    let path = tmp.path("data.csv");
+    write(&path, b"a,b\n1,2\n");
+
+    let mut s = csv_session(&path);
+    let base = s.row_count();
+    s.append_row(vec!["5".into(), "6".into()]).unwrap();
+    s.append_row(vec!["7".into(), "8".into()]).unwrap();
+
+    assert_eq!(s.appended_start(), base);
+    assert_eq!(
+        s.appended_rows(),
+        &[
+            vec!["5".to_string(), "6".to_string()],
+            vec!["7".to_string(), "8".to_string()]
+        ],
+        "UI 保存前要能直接读到追加行内容"
+    );
+    assert_eq!(s.row_count(), base + 2);
+
+    // 追加行上的格子可编辑，edited_cell 负责覆盖显示
+    s.set_cell(base + 1, 0, "9".into()).unwrap();
+    assert_eq!(s.edited_cell(base + 1, 0), Some("9"));
+    assert_eq!(s.appended_rows()[1][0], "7", "appended_rows 保持原字段");
+
+    assert!(s.undo(), "撤销编辑");
+    assert_eq!(s.edited_cell(base + 1, 0), None);
+    assert_eq!(s.appended_rows()[1][0], "7");
+
+    assert!(s.undo(), "撤销第二行追加");
+    assert_eq!(s.appended_rows().len(), 1);
+    assert_eq!(s.appended_start(), base);
+}
+
+#[test]
+fn appended_rows_are_per_sheet() {
+    let tmp = Tmp::new("appended-sheet");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let mut s = EditSession::new_for_test(&path).unwrap();
+    assert!(s.appended_rows().is_empty());
+
+    s.set_sheet(1, 1, 1).unwrap();
+    s.append_row(vec!["sheet2".into()]).unwrap();
+    assert_eq!(s.appended_rows(), &[vec!["sheet2".to_string()]]);
+    assert_eq!(s.appended_start(), s.row_count() - 1);
+
+    // 切回 sheet 0：sheet2 的追加行不应串过来
+    s.set_sheet(0, 2, 5).unwrap();
+    assert!(s.appended_rows().is_empty());
+    assert_eq!(s.appended_start(), s.row_count());
+}
+
+#[test]
 fn undo_only_covers_set_cell_and_append_and_clears_after_save() {
     let tmp = Tmp::new("undo");
     let path = tmp.path("data.csv");

@@ -335,6 +335,27 @@ impl EditSession {
         self.edits.get(&(self.sheet, row, col)).map(String::as_str)
     }
 
+    /// 当前 sheet 第一行追加行在整表里的绝对行号（0 基）。
+    ///
+    /// UI 画保存前的追加行：`appended_start()..row_count()` 都是追加行，
+    /// 取 `appended_rows()[row - appended_start()]`；某格若之后被
+    /// `set_cell(row, col, ..)` 改过，再用 `edited_cell(row, col)` 覆盖。
+    pub fn appended_start(&self) -> usize {
+        self.rows_total(self.sheet)
+            .saturating_sub(self.appended.get(self.sheet).map(Vec::len).unwrap_or(0))
+    }
+
+    /// 当前 sheet 的追加行（保存前显示用，按追加顺序）。
+    ///
+    /// 只含 `append_row` 传入的原始字段，**不含**之后 `set_cell` 的覆盖值；
+    /// UI 要显示最终值，仍需叠加 `edited_cell(row, col)`。
+    pub fn appended_rows(&self) -> &[Vec<String>] {
+        self.appended
+            .get(self.sheet)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// 末尾追加一行（追加到最后一个有内容的行之后，忽略末尾空行，REQ-066）。
     pub fn append_row(&mut self, fields: Vec<String>) -> Result<(), WriteError> {
         self.ensure_editable()?;

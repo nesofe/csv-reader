@@ -31,7 +31,10 @@ const AUTOFIT_CHARS: usize = 160;
 
 struct ResizeDrag {
     col: usize,
+    /// 按下那一帧的宽度，之后不再读当前宽度（否则会形成反馈环）。
     start_width: f32,
+    /// 按下时的指针 x，之后只用它和当前 x 做绝对定位。
+    press_x: f32,
 }
 
 pub struct TableView {
@@ -371,18 +374,38 @@ impl TableView {
                 Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { accent } else { line }),
             );
 
-            if resp.drag_started() {
+            if resp.drag_started() && !matches!(&self.drag, Some(d) if d.col == c) {
+                // 只在这一帧读一次当前宽度；press_x 也固定下来。
+                // 之后宽度完全由「按下帧基准 + 指针总位移」决定，不再碰当前宽度。
+                let press_x = ui
+                    .ctx()
+                    .input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos())
+                            .map(|p| p.x)
+                    })
+                    .unwrap_or(screen_x);
                 self.drag = Some(ResizeDrag {
                     col: c,
                     start_width: widths[c],
+                    press_x,
                 });
             }
             if resp.dragged() {
                 if let Some(d) = &self.drag {
                     if d.col == c {
-                        let w = (d.start_width + resp.drag_delta().x).clamp(COL_MIN, COL_MAX);
-                        if let Some(slot) = self.widths.get_mut(c) {
-                            *slot = w;
+                        let now_x = ui.ctx().input(|i| {
+                            i.pointer
+                                .interact_pos()
+                                .or_else(|| i.pointer.latest_pos())
+                                .map(|p| p.x)
+                        });
+                        if let Some(now_x) = now_x {
+                            let w = resize_width(d.start_width, d.press_x, now_x, COL_MIN, COL_MAX);
+                            if let Some(slot) = self.widths.get_mut(c) {
+                                *slot = w;
+                            }
                         }
                     }
                 }
@@ -496,6 +519,15 @@ pub fn h_offset_for_col(widths: &[f32], freeze_first: bool, c: usize) -> f32 {
     }
     let start = scroll_start(freeze_first).min(c);
     widths[start..c.min(widths.len())].iter().sum()
+}
+
+/// 拖动列边界的宽度：**绝对定位，绝不累加增量**。
+///
+/// `start_width` 是按下那一帧的列宽，`press_x` 是按下时的指针 x，
+/// `now_x` 是当前指针 x。结果只由这三个固定量决定，与调用次数、上一帧宽度
+/// 都无关；指针单调移动时宽度必然单调，不会出现"宽度在抖"的反馈环。
+pub fn resize_width(start_width: f32, press_x: f32, now_x: f32, min: f32, max: f32) -> f32 {
+    (start_width + (now_x - press_x)).clamp(min, max)
 }
 
 /// 按内容算列宽：取标题与单元格里最宽的一条，加上内边距，再夹到上下限。
@@ -637,6 +669,46 @@ mod tests {
         assert_eq!(h_offset_for_col(&w, true, 2), 50.0);
         // 越界不 panic
         assert_eq!(h_offset_for_col(&w, false, 9), 230.0);
+    }
+
+    #[test]
+    fn 拖动列宽随指针单调且用绝对基准() {
+        let (start, press) = (120.0f32, 300.0f32);
+        // 往右拖：x 单调递增 → 宽度单调不减
+        let mut prev = resize_width(start, press, press, COL_MIN, COL_MAX);
+        assert_eq!(prev, start);
+        for x in [301.0, 305.0, 340.0, 399.0, 600.0, 900.0] {
+            let w = resize_width(start, press, x, COL_MIN, COL_MAX);
+            assert!(w >= prev, "x={x} width={w} prev={prev}");
+            prev = w;
+        }
+        // 往左拖：x 单调递减 → 宽度单调不增
+        let mut prev = resize_width(start, press, press, COL_MIN, COL_MAX);
+        for x in [299.0, 280.0, 250.0, 100.0, 0.0] {
+            let w = resize_width(start, press, x, COL_MIN, COL_MAX);
+            assert!(w <= prev, "x={x} width={w} prev={prev}");
+            prev = w;
+        }
+        // 同一组输入反复调用结果相同（不是增量累加）
+        for _ in 0..5 {
+            assert_eq!(resize_width(100.0, 50.0, 120.0, COL_MIN, COL_MAX), 170.0);
+        }
+    }
+
+    #[test]
+    fn 拖动列宽夹紧到上下限() {
+        // 往右拖过头 → 上限
+        assert_eq!(
+            resize_width(100.0, 0.0, 10_000.0, COL_MIN, COL_MAX),
+            COL_MAX
+        );
+        // 往左拖过头 → 下限
+        assert_eq!(
+            resize_width(100.0, 10_000.0, 0.0, COL_MIN, COL_MAX),
+            COL_MIN
+        );
+        // 从右往左拖到中间：100 - 30 = 70
+        assert_eq!(resize_width(100.0, 200.0, 170.0, COL_MIN, COL_MAX), 70.0);
     }
 
     #[test]

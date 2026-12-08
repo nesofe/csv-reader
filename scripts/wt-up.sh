@@ -18,6 +18,7 @@ TREE="$WT_PARENT/$NAME"
 
 git -C "$MAIN_ROOT" rev-parse --verify --quiet refs/heads/main >/dev/null || die "主仓没有 main 分支：$MAIN_ROOT"
 [[ ! -e "$TREE" ]] || die "目录已存在，不覆盖：$TREE"
+[[ ! -L "$TREE" ]] || die "路径是符号链接（可能指向别处），拒绝创建：$TREE"
 mkdir -p "$WT_PARENT"
 
 if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
@@ -25,7 +26,13 @@ if git -C "$MAIN_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
   git -C "$MAIN_ROOT" worktree add "$TREE" "$BRANCH"
   BASE="（沿用已有分支）"
 else
-  git -C "$MAIN_ROOT" worktree add "$TREE" -b "$BRANCH" main
+  # worktree add 可能建好分支后失败（例如残留的悬空符号链接），
+  # 那样会留下一个没有 worktree 的悬空分支，下次 wt-up 就变成「沿用已有分支」。
+  # 失败时把刚建的分支回滚掉。
+  if ! git -C "$MAIN_ROOT" worktree add "$TREE" -b "$BRANCH" main; then
+    git -C "$MAIN_ROOT" branch -D "$BRANCH" >/dev/null 2>&1 || true
+    die "创建 worktree 失败，已回滚分支 $BRANCH"
+  fi
   BASE="main"
 fi
 

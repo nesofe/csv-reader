@@ -62,11 +62,13 @@ RECORDED="$(git -C "$MAIN_ROOT" worktree list --porcelain | awk -v t="worktree $
 # --- 未跟踪 / ignored 内容检查 ---
 # `git status --porcelain` 默认不列 ignored 文件，必须加 --ignored，
 # 否则 samples/real-*.csv 这类真实样本会被静默删掉。
+# 必须显式 --untracked-files=normal：若用户/CI 的 git 配置里有
+# status.showUntrackedFiles=no，连 `!!` 行都会被吞掉，检查形同虚设。
 #
 # 构建产物 target/、dist/ 是写死的白名单前缀（不接受参数、环境变量或通配）：
 # 它们每次构建都在，若也拒绝，--force 就会变成肌肉记忆，反而更危险。
 # 但放行不等于悄悄删——删除前必须把路径和文件数打印出来。
-PENDING="$(git -C "$TREE" status --porcelain --ignored)"
+PENDING="$(git -C "$TREE" status --porcelain --ignored --untracked-files=normal)"
 BUILD_ARTIFACTS=()
 REFUSED=()
 while IFS= read -r line; do
@@ -84,6 +86,15 @@ while IFS= read -r line; do
     *) REFUSED+=("$line") ;;
   esac
 done <<<"$PENDING"
+
+# assume-unchanged 的文件在 status 里永远看不见，本地改动会被一起删掉，同样要拦。
+ASSUMED="$(git -C "$TREE" ls-files -v | sed -n 's/^[a-z] /[assume-unchanged] /p')"
+if [[ -n "$ASSUMED" ]]; then
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && REFUSED+=("$line")
+  done <<<"$ASSUMED"
+fi
+
 
 if [[ ${#REFUSED[@]} -gt 0 ]]; then
   if [[ "$FORCE" -eq 0 ]]; then

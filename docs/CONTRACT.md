@@ -21,6 +21,9 @@ impl Doc {
     fn read_only(&self) -> bool;
     fn scan(&self) -> ScanState;             // Idle / Scanning{done,total} / Cancelled
     fn cancel_scan(&self);
+    // Windows 写回必需：rename 不能覆盖仍被映射的文件
+    fn unmap(&mut self);
+    fn remap(&mut self);
 }
 ```
 
@@ -29,6 +32,23 @@ impl Doc {
 1. **`page()` 是唯一取数方式。** 任何"一次把所有行读进内存"的实现都违反契约（100 万行会炸）。允许内部缓存，但调用方视角必须是分页。
 2. **`page()` 与 `cell_raw()` 返回的是"显示值"与"存储值"两个不同东西。** 日期在 `page()` 里是 `2026-01-08`，在 `cell_raw()` 里是 `46030`。UI 的「查看原始值」开关只切这两个来源。
 3. **`scan()` 必须非阻塞。** UI 每帧读一次进度；`cancel_scan()` 之后 `page()` 必须返回已就绪的部分，不能 panic、不能返回半截乱码。
+
+
+### 1.1 写回前必须 unmap（Windows 硬约束）
+
+Windows **不允许 `rename` 覆盖仍被内存映射的文件**（`ERROR_ACCESS_DENIED` / 1224）。Linux 上不报错，所以这个缺陷只在真机暴露。
+
+- `Doc::unmap()` 释放 mmap，但**保留已解析的 offsets / 数据**；`Doc::remap()` 重新映射，**不重新解析**（xlsx 不必二次解析）。
+- **任何写回路径**（UI 保存、CLI `set`/`append`）在调用 `write::` 之前必须先 `unmap`，写完后 `remap`。
+- 违反后果：Windows 上保存永远失败（安全失败、不落盘），用户会以为"改了但没存上"。
+
+### 1.2 `write` 模块的唯一例外
+
+`src/write` 允许用 `calamine` **只读重读原文件**，目的是拿到逐格类型与 `number_format`（写回保真必需）。这是唯一授权直接读文件的模块；UI 与 CLI 仍然禁止。理由：把这些信息塞进 `Doc` 接口只为一个消费者服务，会让契约膨胀。
+
+### 1.3 备份必须能被本程序打开
+
+`Doc::open` 按扩展名分派，因此必须识别 `*.bak-YYYYMMDD-HHMMSS` 这种名字：去掉 `.bak-时间戳` 后取原扩展名。否则 REQ-063 的「每个备份都能打开」无法验收。
 
 ## 2. 线程模型
 

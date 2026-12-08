@@ -21,8 +21,6 @@ eframe = { version = "0.38", default-features = false, features = [
     # 系统字体回退：epaint 内置字体不含 CJK，不开这个中文全是方块（REQ-012）
     "system_fonts",
  ] }
-# TODO: f3-view 合并后删除（旧 ui 骨架仍在用，新表格已改为自绘）
-egui_extras = "0.38"
 memmap2 = "0.9"
 encoding_rs = "0.8"
 calamine = "0.40"

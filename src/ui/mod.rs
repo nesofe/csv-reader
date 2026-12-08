@@ -312,7 +312,7 @@ impl App {
                 match &notice.error {
                     Some(err) => {
                         ui.colored_label(ERR_COLOR, format!("保存失败：{err}"));
-                        ui.label("原有改动仍保留在界面上，可重试或另存为。");
+                        ui.label("原有改动仍保留在界面上，可重试（Ctrl+S）。");
                     }
                     None => {
                         ui.horizontal(|ui| {
@@ -1553,6 +1553,23 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("日期") && t.contains("无法识别")),
             "界面应逐条显示保存 warning：{texts:?}"
+        );
+
+        // xlsx 保存后必须重开 Doc：remap 不重解析，否则「文件已改、界面没变」
+        assert!(app.session.is_none(), "xlsx 保存后应丢弃旧会话");
+        wait_scan_done(&app);
+        let row = app
+            .doc
+            .as_ref()
+            .unwrap()
+            .page(0, 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            row.get(2).map(String::as_str),
+            Some("明天"),
+            "重开后界面数据必须是刚保存的新值"
         );
 
         let _ = std::fs::remove_file(&path);

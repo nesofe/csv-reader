@@ -8,13 +8,20 @@
 //! `scan()` 返回 `ScanState::Failed(e)` 时：显示 `e` 的中文文案（`OpenError` 的
 //! Display），**不渲染表格**，并禁用跳转 / 表头 / 冻结等交互入口。失败必须走
 //! `Failed` 这个状态，不能用 `scan_error()` 旁路。
+//!
+//! # 保存与降级提示（REQ-062 / REQ-067）
+//!
+//! `Ctrl+S` → `doc.unmap()` → `EditSession::save(None)` → `doc.remap()`。
+//! `SaveReport.warnings` **必须逐条显示**（日期降级等静默降级的反面），
+//! 显示在底部常驻面板里，直到用户点「知道了」；保存失败同样常驻并保留改动。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
 
 use crate::core::{Doc, ScanState};
+use crate::write::{EditSession, SaveReport, WriteError};
 
 mod config;
 mod goto;
@@ -39,6 +46,40 @@ pub struct App {
     table: TableView,
     goto: GotoState,
     cancel_requested: bool,
+    /// 编辑会话：首次编辑时才创建（文本文件会全量快照，不能每个文件都建）。
+    session: Option<EditSession>,
+    /// 最近一次保存的结果/错误；warnings 必须逐条展示（REQ-067）。
+    save_notice: Option<SaveNotice>,
+    /// 下一帧请求一次重绘（面板首帧按内容定高，需要第二帧才稳定）。
+    repaint_pending: bool,
+}
+
+/// 保存结果提示。`warnings` 非空时逐条显示，不允许只打日志。
+struct SaveNotice {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+    warnings: Vec<String>,
+    error: Option<String>,
+}
+
+impl SaveNotice {
+    fn from_report(report: SaveReport) -> Self {
+        Self {
+            target: report.target,
+            backup: report.backup,
+            warnings: report.warnings,
+            error: None,
+        }
+    }
+
+    fn from_error(err: WriteError) -> Self {
+        Self {
+            target: PathBuf::new(),
+            backup: None,
+            warnings: Vec::new(),
+            error: Some(err.to_string()),
+        }
+    }
 }
 
 /// `Ctrl+G` 对话框状态。
@@ -97,6 +138,9 @@ impl Default for App {
             table: TableView::default(),
             goto: GotoState::default(),
             cancel_requested: false,
+            session: None,
+            save_notice: None,
+            repaint_pending: false,
         }
     }
 }
@@ -122,6 +166,8 @@ impl App {
                 self.goto.reset();
                 self.error = None;
                 self.cancel_requested = false;
+                self.session = None;
+                self.save_notice = None;
                 self.doc = Some(d);
             }
             Err(e) => {
@@ -141,13 +187,27 @@ impl App {
         {
             self.goto.open();
         }
+        // Ctrl+S：与跳转同一 gate（扫描中/解析失败不落盘）
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.doc.is_some()
+            && !self.is_scanning()
+            && !self.is_scan_failed()
+        {
+            self.save_now();
+        }
 
         self.toolbar(ui);
+        self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         // 失败/扫描中不弹跳转框：按钮与 Ctrl+G 都已拦住，这里再兜一层，
         // 保证「每条通路都挡住」，不会出现窗口残留。
         if self.goto.visible && !self.is_scan_failed() && !self.is_scanning() {
             self.goto_window(ui);
+        }
+        if std::mem::take(&mut self.repaint_pending) {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -160,6 +220,94 @@ impl App {
 
     fn is_scan_failed(&self) -> bool {
         matches!(self.doc.as_ref().map(Doc::scan), Some(ScanState::Failed(_)))
+    }
+
+    /// 保存当前编辑会话：unmap → save → remap（Windows 上漏了 unmap 会「改了但存不上」）。
+    ///
+    /// 没有会话时不会为了「无改动」去建会话（文本文件建会话要全量快照）；
+    /// 但只读 / xls / ods 要给出明确中文原因（REQ-065 / REQ-070）。
+    fn save_now(&mut self) {
+        if self.session.is_none() {
+            let Some(doc) = self.doc.as_ref() else {
+                return;
+            };
+            let read_only = doc.read_only();
+            let msg = if matches!(self.ext.as_str(), "xls" | "ods") {
+                "该格式暂不支持保存，可以查看或用其他工具转换".to_string()
+            } else if read_only {
+                "文件较大，已以只读方式打开，不能保存".to_string()
+            } else {
+                // 没有改动：Ctrl+S 是空操作（不重写文件、不产生备份）
+                return;
+            };
+            self.save_notice = Some(SaveNotice::from_error(WriteError::Permission(msg)));
+            self.repaint_pending = true;
+            return;
+        }
+
+        if let Some(doc) = self.doc.as_mut() {
+            doc.unmap();
+        }
+        let result = match self.session.as_mut() {
+            Some(session) => session.save(None),
+            None => return,
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.remap();
+        }
+
+        self.save_notice = Some(match result {
+            Ok(report) => SaveNotice::from_report(report),
+            Err(err) => SaveNotice::from_error(err),
+        });
+        self.repaint_pending = true;
+    }
+
+    /// 底部常驻提示条：保存结果 + 逐条 warnings（REQ-067，不允许静默降级）。
+    fn save_notice_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.save_notice.as_ref() else {
+            return;
+        };
+        // 底部面板首帧按 interact_size 定高，内容多时会被裁；显式给一个够高的
+        // min_size，再 request_repaint 一次，保证 warnings 立刻逐条可见。
+        let rows = if notice.error.is_some() {
+            3
+        } else {
+            2 + notice.warnings.len() + usize::from(!notice.warnings.is_empty())
+        };
+        let min_height = 12.0 + 22.0 * rows as f32;
+        let mut dismiss = false;
+        egui::Panel::bottom("save_notice")
+            .min_size(min_height)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                match &notice.error {
+                    Some(err) => {
+                        ui.colored_label(ERR_COLOR, format!("保存失败：{err}"));
+                        ui.label("原有改动仍保留在界面上，可重试或另存为。");
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("已保存：{}", notice.target.display()));
+                            if let Some(backup) = &notice.backup {
+                                ui.weak(format!("（备份 {}）", backup.display()));
+                            }
+                        });
+                    }
+                }
+                if !notice.warnings.is_empty() {
+                    ui.label("保存提示：");
+                    for warning in &notice.warnings {
+                        ui.colored_label(WARN_COLOR, format!("• {warning}"));
+                    }
+                }
+                if ui.button("知道了").clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            self.save_notice = None;
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -626,6 +774,101 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("没有数据行")),
             "应提示无数据行：{texts:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 保存警告逐条显示且失败也常驻() {
+        // 两条 warning 必须都出现在画面上（不许只打日志/只显示第一条）
+        let mut app = App::default();
+        app.save_notice = Some(SaveNotice::from_report(SaveReport {
+            target: PathBuf::from("/tmp/a.xlsx"),
+            backup: None,
+            rows_written: 3,
+            warnings: vec![
+                "C1 原本是日期，输入的「明天」无法识别，已按文本保存".into(),
+                "D2 的前导零已保留为文本".into(),
+            ],
+        }));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("明天")),
+            "第一条 warning 未显示：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("前导零")),
+            "第二条 warning 未显示：{texts:?}"
+        );
+
+        // 保存失败：中文原因 + 改动仍保留的提示都要显示
+        let mut app = App::default();
+        app.save_notice = Some(SaveNotice::from_error(WriteError::Permission(
+            "文件正被 Excel 占用，请关闭后重试".into(),
+        )));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("被 Excel 占用")),
+            "保存失败原因未显示：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("仍保留")),
+            "失败时应提示改动仍在：{texts:?}"
+        );
+    }
+
+    fn make_date_xlsx(path: &std::path::Path) {
+        use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "007").unwrap();
+        ws.write_string(0, 1, "北京").unwrap();
+        let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+        ws.write_datetime_with_format(
+            0,
+            2,
+            ExcelDateTime::from_ymd(2026, 1, 8).unwrap(),
+            &date_fmt,
+        )
+        .unwrap();
+        wb.save(path).unwrap();
+    }
+
+    #[test]
+    fn 日期降级警告经过保存流程后显示在界面() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("csv-reader-f3-save-{}.xlsx", std::process::id()));
+        make_date_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        // 模拟「编辑 C1 为无法识别的日期文本」——这正是将来 edit 接线要做的事
+        app.session = Some(EditSession::new(app.doc.as_ref().unwrap()));
+        app.session
+            .as_mut()
+            .unwrap()
+            .set_cell(0, 2, "明天".into())
+            .unwrap();
+
+        app.save_now();
+        let notice = app.save_notice.as_ref().expect("保存应产生报告");
+        assert!(notice.error.is_none(), "保存应成功：{:?}", notice.error);
+        assert_eq!(notice.warnings.len(), 1, "日期降级必须给 warning");
+        assert!(
+            notice.warnings[0].contains("日期"),
+            "{}",
+            notice.warnings[0]
+        );
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("日期") && t.contains("无法识别")),
+            "界面应逐条显示保存 warning：{texts:?}"
         );
 
         let _ = std::fs::remove_file(&path);

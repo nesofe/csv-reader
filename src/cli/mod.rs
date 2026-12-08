@@ -4,12 +4,23 @@
 //! 退出码按 REQ-091：0 成功 / 1 用法 / 2 不可读 / 3 格式或损坏 /
 //! 4 数据校验 / 5 写盘 / 6 内部。
 //!
-//! 当前已知缺口（等队友交付后接入）：
-//! - `set` / `append` 的真实写回：core 尚无写回能力（F5/F6），参数解析、
-//!   `--dry-run` 报告、边界校验已完成，落盘前返回退出码 6 并保持文件不变。
-//! - `inspect --sheet` 切换非默认 sheet、`--encoding` 切换编码：core 尚无
-//!   `select_sheet` / 编码切换 API（F2），会给出中文提示并返回 6。
-//! - `selftest` 的「备份」「写回往返」两项因此暂报失败。
+//! ## 接线清单（等 core F1/F2、write F5/F6 合进 main 后逐项做，做完删掉对应项）
+//!
+//! 1. xlsx/xls/ods 就绪：`info` / `sheets` / `inspect` 在 `Doc::open` 后必须先
+//!    `doc.wait_ready()`。就绪前 `row_count()` 是 0、`sheets()` 只是「文件名」
+//!    占位；真实 sheet 名要从 `doc.sheet_names()` 取。
+//! 2. sheet 切换：`inspect --sheet 名称` 定位下标后调 `doc.select_sheet(i)`，
+//!    然后删掉 `ensure_sheet()` 里「尚未由 core 提供」的 6 兜底。
+//! 3. 编码切换：`inspect --encoding 名称` 调 `doc.set_encoding_name(名称)`，
+//!    然后删掉 `ensure_encoding()` 里「尚未由 core 提供」的 6 兜底。
+//! 4. 写回：`set` / `append` 校验通过后接 `write::EditSession` 落盘；删掉命令
+//!    末尾「写回能力尚未由 core 提供」的 6 兜底。写失败必须走 `WriteError` → 5
+//!    （AC-59a：写盘失败 = 5；留着 6 会和验收冲突）。
+//! 5. `selftest`：备份、写回往返改成真跑（临时文件→写回→回读校验），删掉现在
+//!    硬编码的 `fail(...)`。
+//!
+//! 当前已知缺口与本清单一一对应：写回（4）、非默认 sheet 与编码切换（2/3）、
+//! selftest 备份与写回（5）都要等对应模块合入后再接，现在不要自己实现。
 
 mod address;
 mod bench;
@@ -64,7 +75,7 @@ pub enum CliError {
     Usage(String),
     /// core 打开文件失败 → 2 / 3 / 6
     Open(OpenError),
-    /// 数据校验失败（越界、sheet 不存在） → 4
+    /// 数据校验失败（单元格地址越界等） → 4；sheet 名不存在属参数错 → 1
     Validation(String),
     /// 写盘失败（无权限、被占用、磁盘满、只读拒绝） → 5
     Write(String),

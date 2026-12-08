@@ -41,6 +41,7 @@ fn parse_file_opt_json(args: &[String], usage: &str) -> Result<(String, bool), C
 pub fn info(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, INFO_USAGE)?;
     let d = open_doc(&path)?;
+    // TODO(接线 1): xlsx/xls/ods 打开后先 doc.wait_ready()；就绪前 row_count()/sheet 数无效。
     let size = fs::metadata(d.path())
         .map(|m| m.len())
         .map_err(|e| CliError::Internal(format!("读取文件大小时失败：{e}")))?;
@@ -73,6 +74,7 @@ pub fn info(args: &[String]) -> Result<(), CliError> {
 pub fn sheets(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, SHEETS_USAGE)?;
     let d = open_doc(&path)?;
+    // TODO(接线 1): xlsx/xls/ods 先 doc.wait_ready()；真实 sheet 名用 doc.sheet_names()。
     let list = d.sheets();
 
     if json {
@@ -189,6 +191,7 @@ fn norm_enc(s: &str) -> String {
     s.to_ascii_lowercase().replace(['-', '_', ' '], "")
 }
 
+// TODO(接线 3): core 提供 set_encoding_name() 后真正切换编码，并删掉下面的 6 兜底。
 /// `--encoding` 目前只能校验：core（F2）还没有切换编码的 API。
 fn ensure_encoding(d: &Doc, requested: &str) -> Result<(), CliError> {
     let req = requested.trim();
@@ -220,6 +223,7 @@ fn ensure_encoding(d: &Doc, requested: &str) -> Result<(), CliError> {
     }
 }
 
+// TODO(接线 2): core 提供 select_sheet() 后在这里真正切换；找不到 sheet 仍回 1。
 /// `--sheet` 目前只能校验：core（F2）还没有 `select_sheet`。
 fn ensure_sheet(d: &Doc, requested: &str) -> Result<(), CliError> {
     let list = d.sheets();
@@ -230,7 +234,8 @@ fn ensure_sheet(d: &Doc, requested: &str) -> Result<(), CliError> {
             "sheet 切换尚未由 core 提供（F2）：请求「{requested}」。现有 sheet：{}",
             names.join("、")
         ))),
-        None => Err(CliError::Validation(format!(
+        // 名字不存在属参数/取值错误，按 REQ-091 回 1；只有地址越界这类数据校验才回 4。
+        None => Err(CliError::Usage(format!(
             "找不到 sheet：「{requested}」。现有 sheet：{}",
             if names.is_empty() {
                 "（无）".to_string()
@@ -244,6 +249,8 @@ fn ensure_sheet(d: &Doc, requested: &str) -> Result<(), CliError> {
 pub fn inspect(args: &[String]) -> Result<(), CliError> {
     let (path, o) = parse_inspect(args)?;
     let d = open_doc(&path)?;
+    // TODO(接线 1/2/3): xlsx/xls/ods 先 doc.wait_ready()；--sheet 调 select_sheet(i)，
+    // --encoding 调 set_encoding_name()，接好后删掉 ensure_sheet/ensure_encoding 的 6 兜底。
     ensure_encoding(&d, o.encoding.as_deref().unwrap_or("auto"))?;
     if let Some(name) = &o.sheet {
         ensure_sheet(&d, name)?;
@@ -404,6 +411,8 @@ pub fn set(args: &[String]) -> Result<(), CliError> {
             d.path().display()
         )));
     }
+    // TODO(接线 4): 接 write::EditSession 落盘；写失败映射 WriteError → 5，
+    // 并删除下面的 6 兜底（AC-59a 要求写盘失败返回 5）。
     Err(CliError::Internal(
         "写回能力尚未由 core 提供（F5/F6），本次未修改文件。可加 --dry-run 查看将要修改的内容。"
             .to_string(),
@@ -466,6 +475,8 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
             d.path().display()
         )));
     }
+    // TODO(接线 4): 接 write::EditSession 落盘；写失败映射 WriteError → 5，
+    // 并删除下面的 6 兜底（AC-59a 要求写盘失败返回 5）。
     Err(CliError::Internal(
         "写回能力尚未由 core 提供（F5/F6），本次未修改文件。".to_string(),
     ))
@@ -633,7 +644,8 @@ pub fn selftest(args: &[String]) -> Result<(), CliError> {
     let items = vec![
         check_encoding(&dir),
         check_parse(&dir),
-        // core 尚无备份 / 写回能力（F5/F6），这两项在交付前如实报失败。
+        // TODO(接线 5): core/write 就绪后，备份与写回往返改为真跑
+        // （临时文件→写回→回读校验），删掉下面这两个硬编码 fail。
         fail("备份", "core 尚未提供备份能力（等待 F5/F6）"),
         fail("写回往返", "core 尚未提供写回能力（等待 F5/F6）"),
     ];

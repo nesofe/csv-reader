@@ -426,11 +426,20 @@ fn quoting_roundtrips_through_core_parser() {
 fn append_goes_after_last_content_and_ignores_trailing_blank_lines() {
     let tmp = Tmp::new("append");
     let path = tmp.path("data.csv");
-    // 3 行内容 + 3 个末尾空行
+    // 3 行内容 + 3 个末尾空行。用原始字节证明样本确实带空行，
+    // 不依赖 core 的 row_count 口径（新 core 已按 REQ-066 不计末尾空行）。
     write(&path, b"a,b\n1,2\n3,4\n\n\n\n");
+    assert_eq!(
+        fs::read(&path)
+            .unwrap()
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count(),
+        6,
+        "样本应为 3 行内容 + 3 个末尾空行"
+    );
 
     let doc = Doc::open(&path).unwrap();
-    assert!(doc.row_count() > 4, "构造的样本应有末尾空行");
     let mut s = EditSession::new(&doc);
     assert_eq!(s.row_count(), 3, "末尾空行不应算内容行");
 
@@ -440,6 +449,8 @@ fn append_goes_after_last_content_and_ignores_trailing_blank_lines() {
     let report = s.save(None).unwrap();
     assert_eq!(report.rows_written, 4);
 
+    // 保存结果必须恰好 4 行、无末尾空行，追加行紧跟最后内容行。
+    assert_eq!(fs::read(&path).unwrap(), b"a,b\n1,2\n3,4\n7,6\n");
     let doc = Doc::open(&path).unwrap();
     assert_eq!(doc.row_count(), 4, "末尾空行不应写回");
     assert_eq!(doc.page(3, 1)[0], vec!["7".to_string(), "6".to_string()]);

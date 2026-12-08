@@ -35,8 +35,9 @@
 
 | AC | 说明 | 卡在谁 | 备注 |
 | --- | --- | --- | --- |
-| AC-52 | xlsx `sheets` 列出 2 个 sheet | CLI 接线 | core 的 xlsx 解析已就绪（review 实测通过），`dev-cli` 调 `wait_ready()?` + `sheet_names()` 即可 |
+| AC-52 | xlsx `sheets` 列出 2 个 sheet | CLI 接线 | core 已合入 main（`a4baba6`），`dev-cli` 接线中 |
 | AC-53 | xlsx `inspect` 内容正确 | 同上 | 同上 |
+| AC-24 | 坏 xlsx 的 `info` 必须 exit 3 | CLI 接线 | core 层已返回 `Failed(Corrupt)`；用户可见行为待接线 |
 | AC-55 | `set` 真实写盘并读回新值 | F5/F6 写回 | `dev-write` 进行中 |
 | AC-56 | `append` 后 `info` 行数 +1 | 同上 | 同上 |
 | AC-57 | `selftest` 四项全通过 | 同上 | 同上 |

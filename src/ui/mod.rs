@@ -393,6 +393,8 @@ impl App {
                 if let Some(session) = self.session.as_mut() {
                     session.undo();
                 }
+                // 撤销追加行后行数会变
+                self.refresh_edit_dimensions();
             }
             Action::RequestSave => self.save_now(),
         }
@@ -406,13 +408,39 @@ impl App {
         if !self.ensure_session() {
             return;
         }
-        let doc_row = table::doc_row_of(row, self.header_row);
+        let doc_row = self.absolute_row(row);
         let result = match self.session.as_mut() {
             Some(session) => session.set_cell(doc_row, col, value),
             None => return,
         };
         if let Err(err) = result {
             self.show_info(err.to_string());
+        }
+    }
+
+    /// 在数据末尾追加一行（REQ-066），并直接进入编辑让用户开始输入。
+    fn append_row(&mut self) {
+        if !self.ensure_session() {
+            return;
+        }
+        let ncols = self.doc.as_ref().map(|doc| doc.col_count()).unwrap_or(0);
+        if ncols == 0 {
+            return;
+        }
+        let result = match self.session.as_mut() {
+            Some(session) => session.append_row(vec![String::new(); ncols]),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_edit_dimensions();
+                let last = self.edit.dimensions().0.saturating_sub(1);
+                let _ = self.edit.select(last, 0);
+                let action = self.edit.on_double_click("");
+                self.apply_edit_action(action);
+                self.repaint_pending = true;
+            }
+            Err(err) => self.show_info(err.to_string()),
         }
     }
 
@@ -451,19 +479,52 @@ impl App {
         self.cell_display_value(row, col)
     }
 
-    /// 单元格当前显示值：先看未保存的编辑，再回落到 `Doc`。
+    /// 显示行 → 会话/Doc 的绝对行号（追加行排在 Doc 全部行之后）。
+    fn absolute_row(&self, row: usize) -> usize {
+        let Some(doc) = self.doc.as_ref() else {
+            return row;
+        };
+        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
+        if row < doc_rows {
+            table::doc_row_of(row, self.header_row)
+        } else {
+            doc.row_count() + (row - doc_rows)
+        }
+    }
+
+    /// 单元格当前显示值：先看未保存的编辑，再回落到追加行 / `Doc`。
     fn cell_display_value(&self, row: usize, col: usize) -> String {
-        let doc_row = table::doc_row_of(row, self.header_row);
+        let Some(doc) = self.doc.as_ref() else {
+            return String::new();
+        };
+        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
+        let appended_field = if row < doc_rows {
+            None
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|session| session.appended_rows().get(row - doc_rows))
+                .and_then(|fields| fields.get(col))
+                .cloned()
+        };
+        let abs_row = if row < doc_rows {
+            table::doc_row_of(row, self.header_row)
+        } else {
+            doc.row_count() + (row - doc_rows)
+        };
         if let Some(value) = self
             .session
             .as_ref()
-            .and_then(|session| session.edited_cell(doc_row, col))
+            .and_then(|session| session.edited_cell(abs_row, col))
         {
             return value.to_string();
         }
-        self.doc
-            .as_ref()
-            .and_then(|doc| doc.page(doc_row, 1).into_iter().next())
+        if let Some(value) = appended_field {
+            return value;
+        }
+        doc.page(abs_row, 1)
+            .into_iter()
+            .next()
             .and_then(|cells| cells.get(col).cloned())
             .unwrap_or_default()
     }
@@ -530,7 +591,12 @@ impl App {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let rows = table::display_rows(doc.row_count(), self.header_row);
+        let rows = table::display_rows(doc.row_count(), self.header_row)
+            + self
+                .session
+                .as_ref()
+                .map(|session| session.appended_rows().len())
+                .unwrap_or(0);
         let ncols = doc.col_count();
         self.edit.set_dimensions(rows, ncols);
         sync_edit_view(&self.edit, &mut self.table);
@@ -606,6 +672,7 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut append_clicked = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
@@ -624,7 +691,12 @@ impl App {
                                 ui.colored_label(ERR_COLOR, "解析失败（原因见下方）");
                             }
                             _ => {
-                                let rows = table::display_rows(d.row_count(), self.header_row);
+                                let rows = table::display_rows(d.row_count(), self.header_row)
+                                    + self
+                                        .session
+                                        .as_ref()
+                                        .map(|session| session.appended_rows().len())
+                                        .unwrap_or(0);
                                 let rows_text = if self.header_row && d.row_count() > 0 {
                                     format!("{rows} 行数据（+1 行表头）")
                                 } else {
@@ -665,6 +737,13 @@ impl App {
                         self.goto.open();
                     }
                 });
+                ui.separator();
+                if ui
+                    .add_enabled(self.edit_enabled(), egui::Button::new("追加行"))
+                    .clicked()
+                {
+                    append_clicked = true;
+                }
                 if let Some(msg) = &self.config_warn {
                     ui.colored_label(WARN_COLOR, msg);
                 }
@@ -674,6 +753,9 @@ impl App {
                 ui.colored_label(ERR_COLOR, err);
             }
         });
+        if append_clicked {
+            self.append_row();
+        }
         if changed {
             self.persist_prefs();
         }
@@ -766,19 +848,21 @@ impl App {
             ui.label("文件没有可显示的内容");
             return;
         }
-        if table::display_rows(row_count, self.header_row) == 0 {
+        let doc_rows = table::display_rows(row_count, self.header_row);
+        let session = self.session.as_ref();
+        let appended = session.map(|s| s.appended_rows()).unwrap_or(&[]);
+        let rows = doc_rows + appended.len();
+        if rows == 0 {
             // 表头仍然要显示，只是没有数据行（REQ-021）
             ui.label("文件只有表头，没有数据行");
         }
-
-        let rows = table::display_rows(row_count, self.header_row);
         if self.edit.dimensions() != (rows, ncols) {
             self.edit.set_dimensions(rows, ncols);
         }
         sync_edit_view(&self.edit, &mut self.table);
         let titles = self.column_titles();
         self.table
-            .ui(ui, doc, self.header_row, &titles, self.session.as_ref());
+            .ui(ui, doc, self.header_row, &titles, session, appended);
     }
 
     /// 列标题：表头开启时取第 1 行；关掉时是「列1 / 列2 …」（REQ-023）。
@@ -1282,6 +1366,74 @@ mod tests {
         assert!(
             texts.iter().any(|t| t == "1Z"),
             "编辑缓冲应画在格子里：{texts:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 追加行可见可编辑可撤销() {
+        let path = temp_csv("append", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert_eq!(app.edit.dimensions(), (1, 2));
+
+        app.append_row();
+        assert_eq!(app.session.as_ref().unwrap().appended_rows().len(), 1);
+        assert_eq!(app.edit.dimensions(), (2, 2), "追加后应多一行");
+        assert!(app.edit.is_editing(), "追加后应直接进入编辑");
+
+        app.feed_key(edit::Key::Char('p'));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t == "p"),
+            "追加行里输入的内容应画出来：{texts:?}"
+        );
+
+        app.feed_key(edit::Key::Tab); // 提交 p，右移
+        app.feed_key(edit::Key::Char('q'));
+        app.feed_key(edit::Key::Enter); // 提交 q
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(2, 0), Some("p"));
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(2, 1), Some("q"));
+
+        // 撤销顺序：q、p、追加行
+        app.feed_key(edit::Key::CtrlZ);
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(
+            app.session.as_ref().unwrap().appended_rows().len(),
+            1,
+            "撤销编辑不应撤掉追加行"
+        );
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(app.session.as_ref().unwrap().appended_rows().len(), 0);
+        assert_eq!(app.edit.dimensions(), (1, 2), "撤销追加后行数应恢复");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 追加行保存后落盘() {
+        let path = temp_csv("append-save", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.append_row();
+        app.feed_key(edit::Key::Char('p'));
+        app.feed_key(edit::Key::Tab);
+        app.feed_key(edit::Key::Char('q'));
+        app.feed_key(edit::Key::Enter);
+        app.feed_key(edit::Key::CtrlS);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("p,q"), "追加行应落盘：{text:?}");
+        assert_eq!(
+            app.session.as_ref().unwrap().appended_rows().len(),
+            0,
+            "保存后追加缓冲应清空"
         );
 
         let _ = std::fs::remove_file(&path);

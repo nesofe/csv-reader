@@ -178,6 +178,7 @@ impl TableView {
         header_row: bool,
         titles: &[String],
         session: Option<&EditSession>,
+        appended: &[Vec<String>],
     ) {
         self.click = None;
         self.double_click = None;
@@ -187,7 +188,9 @@ impl TableView {
             return;
         }
         // rows 可以为 0（只有表头）：表头照画，表体为空（REQ-021）。
-        let rows = display_rows(doc.row_count(), header_row);
+        // 追加行（未保存）排在 Doc 的数据行后面，一起算进可视区。
+        let doc_rows = display_rows(doc.row_count(), header_row);
+        let rows = doc_rows + appended.len();
         let header_off = doc_row_of(0, header_row);
 
         // 本帧使用一份宽度快照，避免绘制闭包里再借 &mut self。
@@ -269,8 +272,14 @@ impl TableView {
                 return;
             }
 
-            // 一帧只取一次数：只取可视行（REQ-045）。
-            let page = doc.page(header_off + first, last - first);
+            // 一帧只取一次数：只取可视行（REQ-045）。追加行不在 Doc 里。
+            let first_doc = first.min(doc_rows);
+            let last_doc = last.min(doc_rows);
+            let page = if last_doc > first_doc {
+                doc.page(header_off + first_doc, last_doc - first_doc)
+            } else {
+                Vec::new()
+            };
             let painter = ui.painter();
             let vx0 = viewport.min.x;
             let vx1 = viewport.max.x;
@@ -304,7 +313,28 @@ impl TableView {
                     bg,
                 );
 
-                let cells = page.get(i - first);
+                let abs_row = if i < doc_rows {
+                    header_off + i
+                } else {
+                    doc.row_count() + (i - doc_rows)
+                };
+                let cells = if i < doc_rows {
+                    page.get(i - first_doc)
+                } else {
+                    None
+                };
+                let appended_row = if i < doc_rows {
+                    None
+                } else {
+                    appended.get(i - doc_rows)
+                };
+                let cell_at = |c: usize| -> &str {
+                    session
+                        .and_then(|s| s.edited_cell(abs_row, c))
+                        .or_else(|| cells.and_then(|v| v.get(c)).map(String::as_str))
+                        .or_else(|| appended_row.and_then(|v| v.get(c)).map(String::as_str))
+                        .unwrap_or("")
+                };
                 // 可横向滚动的列
                 for c in scroll_start(freeze)..ncols {
                     let cx = col_x(&widths, c);
@@ -317,10 +347,7 @@ impl TableView {
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
-                    let text = session
-                        .and_then(|s| s.edited_cell(header_off + i, c))
-                        .or_else(|| cells.and_then(|v| v.get(c)).map(String::as_str))
-                        .unwrap_or("");
+                    let text = cell_at(c);
                     if is_sel && editing {
                         paint_edit_cell(
                             painter,
@@ -365,10 +392,7 @@ impl TableView {
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
-                    let text = session
-                        .and_then(|s| s.edited_cell(header_off + i, 0))
-                        .or_else(|| cells.and_then(|v| v.get(0)).map(String::as_str))
-                        .unwrap_or("");
+                    let text = cell_at(0);
                     if is_sel && editing {
                         paint_edit_cell(
                             painter,

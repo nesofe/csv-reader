@@ -220,31 +220,13 @@ fn six_saves_keep_only_five_backups() {
         })
         .collect();
     assert_eq!(backups.len(), 5, "REQ-063：只保留最近 5 个备份");
-    // REQ-063：备份必须能被本程序直接打开（05cb592 起 core 识别 `.bak-*`）。
-    // 旧 core 按扩展名分派会拒绝；probe 一次，能直接打开就强制直接断言，
-    // 不能才退回"复制成 .csv 验内容"，避免在旧 core 上误报。
-    let core_opens_bak = {
-        let probe = tmp.path("probe.csv.bak-20260101-000000");
-        fs::copy(&path, &probe).unwrap();
-        Doc::open(&probe).is_ok()
-    };
-    println!("[info] core 直接识别 .bak-* = {core_opens_bak}");
-    for (i, b) in backups.iter().enumerate() {
-        if core_opens_bak {
-            assert!(
-                Doc::open(b).is_ok(),
-                "REQ-063：备份必须能被本程序直接打开：{}",
-                b.display()
-            );
-        } else {
-            let check = tmp.path(&format!("check-{i}.csv"));
-            fs::copy(b, &check).unwrap();
-            assert!(
-                Doc::open(&check).is_ok(),
-                "备份内容应能被本程序正常打开：{}",
-                b.display()
-            );
-        }
+    // REQ-063：备份必须能被本程序直接打开（main 的 core 已识别 `.bak-*`）。
+    for b in &backups {
+        assert!(
+            Doc::open(b).is_ok(),
+            "REQ-063：备份必须能被本程序直接打开：{}",
+            b.display()
+        );
     }
 }
 

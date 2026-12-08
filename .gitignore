@@ -1,0 +1,16 @@
+# 编译产物（共享 target 目录也在此排除范围内）
+/target/
+
+# 保存前自动生成的备份
+*.bak-*
+
+# 脚本生成的大样本，不入库
+/samples/generated/
+
+# 打包产物
+/dist/
+
+# 编辑器与系统杂项
+.DS_Store
+Thumbs.db
+*.swp

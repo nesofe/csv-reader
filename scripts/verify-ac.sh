@@ -69,6 +69,12 @@ if [[ ! -x "$BIN" ]]; then
   printf '通过 %s / 失败 1\n' "$PASS"
   exit 1
 fi
+# 复算用：标明这次门禁跑的是哪个 commit 的二进制（写 stderr，不打乱 stdout 的固定格式）。
+# 在旧 checkout 里跑会构建出旧二进制，这一行能让人一眼看出测的不是目标版本。
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BIN_MTIME="$(stat -c '%y' "$BIN" 2>/dev/null | cut -d. -f1 || echo unknown)"
+printf '[目标] commit %s · 二进制 %s（构建于 %s）\n' "$HEAD_SHA" "$BIN" "$BIN_MTIME" >&2
+
 
 # ---------- 2. 现造样本（全部在 TMP 里，不碰仓库） ----------
 # 普通 CSV：表头 + 2 数据行、3 列，够做越界与写回检查。

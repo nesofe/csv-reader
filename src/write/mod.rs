@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 
 use crate::core::Doc;
@@ -81,7 +81,11 @@ pub struct SaveReport {
     /// 备份文件路径；首次保存或无备份时为 None
     pub backup: Option<PathBuf>,
     pub rows_written: usize,
-    /// 保存过程中发生的、必须告知用户的降级（例如日期格输入无法识别，已按文本保存）
+    /// 保存过程中发生的、必须告知用户的降级（例如日期格输入无法识别，已按文本保存）。
+    ///
+    /// **f3-view 接线要求**：保存成功后必须把每一条 `warnings` 展示给用户
+    /// （状态栏 / 对话框 / 提示条均可），不能只写日志或静默丢弃；否则 REQ-067
+    /// 的日期降级提示等于没有。别只把这条要求留在群聊里。
     pub warnings: Vec<String>,
 }
 
@@ -154,8 +158,13 @@ impl EditSession {
             (_, None) => (TextEnc::Utf8, None),
         };
         let delim = doc.delimiter().unwrap_or(',');
-        let crlf = detect_crlf(&path, enc);
         let read_only = doc.read_only();
+        // 只有可编辑的文本文件需要判断行尾；xlsx 不写行尾，只读会话永不写盘。
+        let crlf = if kind == Kind::Delimited && !read_only {
+            detect_crlf(&path, enc)
+        } else {
+            false
+        };
         let sheet_count = doc.sheets().len().max(1);
 
         let mut base_rows = vec![0usize; sheet_count];
@@ -439,7 +448,7 @@ impl EditSession {
 
         if let Some(name) = &self.unsupported_encoding {
             return Err(WriteError::WriteFailed(format!(
-                "当前编码「{name}」暂不支持写回，已取消保存；请切换编码或另存为新文件。原文件未被修改"
+                "当前编码「{name}」暂不支持写回，已取消保存；请切换编码后重试。原文件未被修改。"
             )));
         }
 
@@ -669,39 +678,84 @@ fn kind_of(path: &Path) -> Kind {
 /// 按**编码**扫描到第一个换行，不限制在前 8KB：首行超长或 UTF-16 的 CRLF
 /// 文件不能被静默改成 LF。
 fn detect_crlf(path: &Path, enc: TextEnc) -> bool {
-    match fs::read(path) {
-        Ok(bytes) => detect_crlf_in(&bytes, enc),
-        Err(_) => cfg!(windows),
+    #[cfg(test)]
+    CRLF_SCANS.with(|c| c.set(c.get() + 1));
+
+    let Ok(mut file) = File::open(path) else {
+        return cfg!(windows);
+    };
+    // 按块读到第一个换行为止；不要整读大文件（xlsx / 只读会话根本不会调用）。
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry: Vec<u8> = Vec::with_capacity(4);
+    let mut base = 0usize; // carry[0] 在文件中的绝对偏移
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return cfg!(windows),
+        };
+        let mut data = Vec::with_capacity(carry.len() + n);
+        data.extend_from_slice(&carry);
+        data.extend_from_slice(&buf[..n]);
+        if let Some(result) = find_newline(&data, base, enc) {
+            return result;
+        }
+        // 保留 4 字节，保证跨块换行与 UTF-16 双字节判定不断裂。
+        let keep = data.len().min(4);
+        base += data.len() - keep;
+        carry.clear();
+        carry.extend_from_slice(&data[data.len() - keep..]);
+    }
+    cfg!(windows)
+}
+
+/// 在 `data`（起始绝对偏移 `base`）里找第一个换行；`Some(true)`=CRLF。
+fn find_newline(data: &[u8], base: usize, enc: TextEnc) -> Option<bool> {
+    match enc {
+        TextEnc::Utf16Le => {
+            for i in 0..data.len().saturating_sub(1) {
+                if (base + i) % 2 == 0 && data[i] == b'\n' && data[i + 1] == 0 {
+                    return Some(if i >= 2 {
+                        data[i - 2] == b'\r' && data[i - 1] == 0
+                    } else {
+                        false
+                    });
+                }
+            }
+            None
+        }
+        TextEnc::Utf16Be => {
+            for i in 0..data.len().saturating_sub(1) {
+                if (base + i) % 2 == 0 && data[i] == 0 && data[i + 1] == b'\n' {
+                    return Some(if i >= 2 {
+                        data[i - 2] == 0 && data[i - 1] == b'\r'
+                    } else {
+                        false
+                    });
+                }
+            }
+            None
+        }
+        _ => {
+            for (i, &b) in data.iter().enumerate() {
+                if b == b'\n' {
+                    return Some(i > 0 && data[i - 1] == b'\r');
+                }
+            }
+            None
+        }
     }
 }
 
-fn detect_crlf_in(bytes: &[u8], enc: TextEnc) -> bool {
-    match enc {
-        TextEnc::Utf16Le => {
-            let mut i = 0;
-            while i + 1 < bytes.len() {
-                if bytes[i] == b'\n' && bytes[i + 1] == 0 {
-                    return i >= 2 && bytes[i - 2] == b'\r' && bytes[i - 1] == 0;
-                }
-                i += 2;
-            }
-            cfg!(windows)
-        }
-        TextEnc::Utf16Be => {
-            let mut i = 0;
-            while i + 1 < bytes.len() {
-                if bytes[i] == 0 && bytes[i + 1] == b'\n' {
-                    return i >= 2 && bytes[i - 2] == 0 && bytes[i - 1] == b'\r';
-                }
-                i += 2;
-            }
-            cfg!(windows)
-        }
-        _ => match bytes.iter().position(|&b| b == b'\n') {
-            Some(i) => i > 0 && bytes[i - 1] == b'\r',
-            None => cfg!(windows),
-        },
-    }
+#[cfg(test)]
+thread_local! {
+    static CRLF_SCANS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// 测试用：本线程调用 `detect_crlf` 的次数（正向对照靠它）。
+#[cfg(test)]
+fn crlf_scan_count() -> usize {
+    CRLF_SCANS.with(|c| c.get())
 }
 
 /// Excel 风格列名（0 -> A）。

@@ -16,7 +16,7 @@ use calamine::{Data, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 
 use super::delimited::TextEnc;
-use super::{detect_crlf_in, map_io_error, EditSession, WriteError};
+use super::{crlf_scan_count, detect_crlf, map_io_error, EditSession, WriteError};
 use crate::core::Doc;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -422,27 +422,105 @@ fn crlf_survives_save_even_when_first_line_is_long() {
 
 #[test]
 fn crlf_detection_scans_past_8k_and_understands_utf16() {
+    let tmp = Tmp::new("crlf-detect");
+    let p = tmp.path("utf8.csv");
+
     let mut long_crlf = vec![b'a'; 20_000];
     long_crlf.extend_from_slice(b"\r\nnext\n");
-    assert!(detect_crlf_in(&long_crlf, TextEnc::Utf8));
-    assert!(!detect_crlf_in(b"a\nb\n", TextEnc::Utf8));
-    assert!(detect_crlf_in(b"a\r\nb\r\n", TextEnc::Utf8));
+    write(&p, &long_crlf);
+    assert!(detect_crlf(&p, TextEnc::Utf8), "首行超 8KB 的 CRLF 要判对");
+    write(&p, b"a\nb\n");
+    assert!(!detect_crlf(&p, TextEnc::Utf8));
+    write(&p, b"a\r\nb\r\n");
+    assert!(detect_crlf(&p, TextEnc::Utf8));
 
-    let le = |s: &str| {
-        let mut v = vec![0xFF, 0xFE];
-        v.extend(s.encode_utf16().flat_map(|u| u.to_le_bytes()));
-        v
-    };
-    assert!(detect_crlf_in(&le("a\r\nb\n"), TextEnc::Utf16Le));
-    assert!(!detect_crlf_in(&le("a\nb\n"), TextEnc::Utf16Le));
+    // 跨 64KB 读块边界：65535 个 a + CRLF，换行落在第二块
+    let mut boundary = vec![b'a'; 65_535];
+    boundary.extend_from_slice(b"\r\nnext\n");
+    write(&p, &boundary);
+    assert!(detect_crlf(&p, TextEnc::Utf8), "跨块边界也要判对");
 
-    let be = |s: &str| {
-        let mut v = vec![0xFE, 0xFF];
-        v.extend(s.encode_utf16().flat_map(|u| u.to_be_bytes()));
-        v
+    let le = tmp.path("utf16le.csv");
+    write(&le, &utf16_bytes("a\r\nb\n", true));
+    assert!(detect_crlf(&le, TextEnc::Utf16Le));
+    write(&le, &utf16_bytes("a\nb\n", true));
+    assert!(!detect_crlf(&le, TextEnc::Utf16Le));
+
+    let be = tmp.path("utf16be.csv");
+    write(&be, &utf16_bytes("a\r\nb\n", false));
+    assert!(detect_crlf(&be, TextEnc::Utf16Be));
+    write(&be, &utf16_bytes("a\nb\n", false));
+    assert!(!detect_crlf(&be, TextEnc::Utf16Be));
+}
+
+fn utf16_bytes(s: &str, little_endian: bool) -> Vec<u8> {
+    let mut out = if little_endian {
+        vec![0xFF, 0xFE]
+    } else {
+        vec![0xFE, 0xFF]
     };
-    assert!(detect_crlf_in(&be("a\r\nb\n"), TextEnc::Utf16Be));
-    assert!(!detect_crlf_in(&be("a\nb\n"), TextEnc::Utf16Be));
+    if little_endian {
+        out.extend(s.encode_utf16().flat_map(|u| u.to_le_bytes()));
+    } else {
+        out.extend(s.encode_utf16().flat_map(|u| u.to_be_bytes()));
+    }
+    out
+}
+
+#[test]
+fn crlf_scan_counter_has_positive_control() {
+    let tmp = Tmp::new("crlf-count");
+    let p = tmp.path("a.csv");
+    write(&p, b"a\r\nb\n");
+
+    let before = crlf_scan_count();
+    assert!(detect_crlf(&p, TextEnc::Utf8));
+    assert_eq!(
+        crlf_scan_count(),
+        before + 1,
+        "正向对照：调用 detect_crlf 必须让计数器 +1，否则后面的 0 断言是假绿"
+    );
+}
+
+#[test]
+fn xlsx_session_does_not_scan_line_endings() {
+    let tmp = Tmp::new("crlf-xlsx");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let doc = Doc::open(&path).unwrap();
+    doc.wait_ready().unwrap();
+    let before = crlf_scan_count();
+    let _session = EditSession::new(&doc);
+    assert_eq!(
+        crlf_scan_count(),
+        before,
+        "xlsx 会话不应读文件判断行尾（xlsx 没有分隔符/行尾写回）"
+    );
+}
+
+#[test]
+fn read_only_session_does_not_scan_line_endings() {
+    let tmp = Tmp::new("crlf-ro");
+    let path = tmp.path("big.csv");
+    // 200_001 行触发 core 的只读阈值（200_000 行）。
+    let mut content = String::with_capacity(2 * 1024 * 1024);
+    {
+        use std::fmt::Write as _;
+        for i in 0..200_001 {
+            writeln!(content, "{i},x").unwrap();
+        }
+    }
+    write(&path, content.as_bytes());
+
+    let doc = Doc::open(&path).unwrap();
+    assert!(
+        doc.read_only(),
+        "核心阈值变了，这个用例会空转：200_001 行必须判定只读"
+    );
+    let before = crlf_scan_count();
+    let _session = EditSession::new(&doc);
+    assert_eq!(crlf_scan_count(), before, "只读会话不写盘，不应扫描行尾");
 }
 
 #[test]
@@ -453,15 +531,37 @@ fn unknown_encoding_refuses_save_instead_of_guessing() {
     write(&path, &before);
 
     let mut s = csv_session(&path);
+    let meta_before = fs::metadata(&path).unwrap();
     s.set_cell(1, 1, "x".into()).unwrap();
     s.unsupported_encoding = Some("UTF-32LE".into());
     let err = s.save(None).unwrap_err();
     assert!(matches!(err, WriteError::WriteFailed(_)), "{err:?}");
-    let text = err.to_string();
-    assert!(text.contains("UTF-32LE"), "{text}");
-    assert!(text.contains("原文件未被修改"), "{text}");
+    assert_eq!(
+        err.to_string(),
+        "保存失败：当前编码「UTF-32LE」暂不支持写回，已取消保存；请切换编码后重试。原文件未被修改。",
+        "未知编码的完整人话文案"
+    );
     assert_same_bytes(&fs::read(&path).unwrap(), &before, "未知编码不得写盘");
     assert!(s.dirty(), "失败后改动必须保留");
+
+    let meta_after = fs::metadata(&path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(meta_after.ino(), meta_before.ino(), "原文件 inode 不应变化");
+        assert_eq!(
+            meta_after.mtime(),
+            meta_before.mtime(),
+            "原文件 mtime 不应变化"
+        );
+    }
+    assert!(
+        fs::read_dir(&tmp.dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")),
+        "失败后不应残留临时文件"
+    );
 }
 
 #[test]

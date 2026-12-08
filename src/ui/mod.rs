@@ -298,12 +298,19 @@ impl App {
         };
         // 底部面板首帧按 interact_size 定高，内容多时会被裁；显式给一个够高的
         // min_size，再 request_repaint 一次，保证 warnings 立刻逐条可见。
-        let rows = if notice.error.is_some() {
-            3
-        } else {
-            2 + notice.warnings.len() + usize::from(!notice.warnings.is_empty())
-        } + usize::from(notice.info.is_some());
-        let min_height = 12.0 + 22.0 * rows as f32;
+        // 面板最多占窗口 40%：warnings 再多也不能把表格挤没，超出部分在面板内滚动
+        let max_height = (ui.available_height() * 0.40).max(80.0);
+        let mut rows = 2 + usize::from(notice.info.is_some());
+        if notice.error.is_some() {
+            rows += 1;
+        }
+        if !notice.warnings.is_empty() {
+            rows += 1; // 「保存提示：」标题
+        }
+        let base_height = 12.0 + 22.0 * rows as f32;
+        let warn_height =
+            (notice.warnings.len() as f32 * 22.0).min((max_height - base_height).max(0.0));
+        let min_height = (base_height + warn_height).min(max_height);
         let mut dismiss = false;
         egui::Panel::bottom("save_notice")
             .min_size(min_height)
@@ -328,9 +335,14 @@ impl App {
                 }
                 if !notice.warnings.is_empty() {
                     ui.label("保存提示：");
-                    for warning in &notice.warnings {
-                        ui.colored_label(WARN_COLOR, format!("• {warning}"));
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("save_warnings")
+                        .max_height(warn_height.max(22.0))
+                        .show(ui, |ui| {
+                            for warning in &notice.warnings {
+                                ui.colored_label(WARN_COLOR, format!("• {warning}"));
+                            }
+                        });
                 }
                 if ui.button("知道了").clicked() {
                     dismiss = true;
@@ -488,7 +500,13 @@ impl App {
         if row < doc_rows {
             table::doc_row_of(row, self.header_row)
         } else {
-            doc.row_count() + (row - doc_rows)
+            // 起点以会话的 appended_start() 为准，不假设计算
+            let start = self
+                .session
+                .as_ref()
+                .map(|session| session.appended_start())
+                .unwrap_or_else(|| doc.row_count());
+            start + (row - doc_rows)
         }
     }
 
@@ -507,11 +525,7 @@ impl App {
                 .and_then(|fields| fields.get(col))
                 .cloned()
         };
-        let abs_row = if row < doc_rows {
-            table::doc_row_of(row, self.header_row)
-        } else {
-            doc.row_count() + (row - doc_rows)
-        };
+        let abs_row = self.absolute_row(row);
         if let Some(value) = self
             .session
             .as_ref()

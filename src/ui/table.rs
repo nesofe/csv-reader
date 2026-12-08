@@ -313,10 +313,14 @@ impl TableView {
                     bg,
                 );
 
+                // 追加行的绝对行号以会话的 appended_start() 为准（不自己算起点）
+                let appended_start = session
+                    .map(|s| s.appended_start())
+                    .unwrap_or_else(|| doc.row_count());
                 let abs_row = if i < doc_rows {
                     header_off + i
                 } else {
-                    doc.row_count() + (i - doc_rows)
+                    appended_start + (i - doc_rows)
                 };
                 let cells = if i < doc_rows {
                     page.get(i - first_doc)

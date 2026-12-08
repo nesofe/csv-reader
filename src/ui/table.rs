@@ -179,6 +179,8 @@ impl TableView {
         titles: &[String],
         session: Option<&EditSession>,
         appended: &[Vec<String>],
+        hits: &[(usize, usize)],
+        current_hit: Option<(usize, usize)>,
     ) {
         self.click = None;
         self.double_click = None;
@@ -332,6 +334,12 @@ impl TableView {
                 } else {
                     appended.get(i - doc_rows)
                 };
+                // 搜索命中：hits 按 (行, 列) 升序，二分查找；Some(true)=当前命中
+                let hit_at = |c: usize| -> Option<bool> {
+                    hits.binary_search(&(abs_row, c))
+                        .ok()
+                        .map(|_| current_hit == Some((abs_row, c)))
+                };
                 let cell_at = |c: usize| -> &str {
                     session
                         .and_then(|s| s.edited_cell(abs_row, c))
@@ -348,6 +356,9 @@ impl TableView {
                     }
                     let rect = Rect::from_min_size(pos2(origin.x + cx, y), vec2(cw, ROW_H));
                     let is_sel = i == sel.0 && c == sel.1;
+                    if let Some(is_current) = hit_at(c) {
+                        painter.rect_filled(rect, 0.0, hit_color(bg, is_current, accent));
+                    }
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
@@ -393,6 +404,9 @@ impl TableView {
                         vec2(widths[0], ROW_H),
                     );
                     let is_sel = i == sel.0 && sel.1 == 0;
+                    if let Some(is_current) = hit_at(0) {
+                        painter.rect_filled(rect, 0.0, hit_color(bg, is_current, accent));
+                    }
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
@@ -931,6 +945,15 @@ fn paint_clipped_text(
     painter
         .with_clip_rect(rect.shrink2(vec2(CELL_PAD * 0.5, 1.0)))
         .galley(pos, galley, color);
+}
+
+/// 搜索命中的底色：普通命中黄色，当前命中用强调色。
+fn hit_color(bg: Color32, is_current: bool, accent: Color32) -> Color32 {
+    if is_current {
+        mix(bg, accent, 0.55)
+    } else {
+        mix(bg, Color32::from_rgb(255, 214, 64), 0.45)
+    }
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {

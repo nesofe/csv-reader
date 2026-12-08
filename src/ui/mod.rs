@@ -28,6 +28,7 @@ use eframe::egui;
 
 use crate::core::{Doc, ScanState};
 use crate::edit::{self, Action};
+use crate::view::Search;
 use crate::write::{EditSession, SaveReport, WriteError};
 
 mod config;
@@ -71,6 +72,16 @@ pub struct App {
     save_as: Option<String>,
     /// 另存为的错误提示（中文）
     save_as_error: Option<String>,
+    /// 搜索状态（D 组）。UI 每帧只推进 `advance`，不同步扫全表。
+    search: Search,
+    search_open: bool,
+    search_input: String,
+    search_case: bool,
+    search_current_col: bool,
+    /// 打开搜索框/改关键字时请求一次焦点
+    search_focus: bool,
+    /// 关键字变化后，等第一个命中出现时自动跳过去
+    search_jump_pending: bool,
 }
 
 /// 关窗弹窗的三个选择。
@@ -188,6 +199,13 @@ impl Default for App {
             allow_close: false,
             save_as: None,
             save_as_error: None,
+            search: Search::new(),
+            search_open: false,
+            search_input: String::new(),
+            search_case: false,
+            search_current_col: false,
+            search_focus: false,
+            search_jump_pending: false,
         }
     }
 }
@@ -219,6 +237,12 @@ impl App {
                 self.last_title.clear();
                 self.save_as = None;
                 self.save_as_error = None;
+                self.search.reset();
+                self.search_open = false;
+                self.search_input.clear();
+                self.search_case = false;
+                self.search_current_col = false;
+                self.search_jump_pending = false;
                 self.doc = Some(d);
             }
             Err(e) => {
@@ -238,12 +262,25 @@ impl App {
         {
             self.goto.open();
         }
+        // Ctrl+F 搜索（与跳转同样的 ready gate）
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            && self.doc.is_some()
+            && !self.is_scanning()
+            && !self.is_scan_failed()
+        {
+            self.open_search();
+        }
         // 关窗拦截：有未保存改动时先取消关闭、弹三选一（REQ-062）
         self.handle_close_request(ui.ctx());
         // 键盘交给 edit::EditState（Ctrl+S 也由它产出 Action，见 feed_key）
         self.handle_edit_keys(ui.ctx());
+        // 搜索分帧推进（每帧 4096 行，百万行不卡）
+        self.advance_search(ui.ctx());
 
         self.toolbar(ui);
+        self.search_bar(ui);
         self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         // 失败/扫描中不弹跳转框：按钮与 Ctrl+G 都已拦住，这里再兜一层，
@@ -480,6 +517,12 @@ impl App {
                 self.save_notice = Some(SaveNotice::from_report(report));
                 self.save_as = None;
                 self.save_as_error = None;
+                self.search.reset();
+                self.search_open = false;
+                self.search_input.clear();
+                self.search_case = false;
+                self.search_current_col = false;
+                self.search_jump_pending = false;
                 self.repaint_pending = true;
                 // 切换到新文件（标题/内容都跟着新文件）
                 self.reload_path(target);
@@ -608,7 +651,8 @@ impl App {
 
     /// 本帧键盘 → [`edit::Key`]。跳转对话框打开时不抢键盘。
     fn handle_edit_keys(&mut self, ctx: &egui::Context) {
-        if self.goto.visible {
+        // 搜索框/跳转框是文本输入，键盘先归它们
+        if self.goto.visible || self.search_open {
             return;
         }
         let Some(doc) = self.doc.as_ref() else {
@@ -658,7 +702,8 @@ impl App {
                 if let Some(session) = self.session.as_mut() {
                     session.undo();
                 }
-                // 撤销追加行后行数会变
+                // 撤销追加行后行数会变；内容也变了，搜索必须重扫
+                self.search.invalidate();
                 self.refresh_edit_dimensions();
             }
             Action::RequestSave => self.save_now(),
@@ -678,8 +723,9 @@ impl App {
             Some(session) => session.set_cell(doc_row, col, value),
             None => return,
         };
-        if let Err(err) = result {
-            self.show_info(err.to_string());
+        match result {
+            Ok(()) => self.search.invalidate(),
+            Err(err) => self.show_info(err.to_string()),
         }
     }
 
@@ -913,6 +959,7 @@ impl App {
                 }
                 self.table.ensure_cols(ncols);
                 sync_edit_view(&self.edit, &mut self.table);
+                self.search.invalidate();
                 self.error = None;
                 self.repaint_pending = true;
             }
@@ -945,6 +992,174 @@ impl App {
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
+        }
+    }
+
+    /// 打开/聚焦搜索框（Ctrl+F）。
+    fn open_search(&mut self) {
+        self.commit_pending_edit();
+        self.search_open = true;
+        self.search_focus = true;
+        self.search.set_query(&self.search_input);
+        self.search_jump_pending = true;
+        self.repaint_pending = true;
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search.reset();
+        self.search_jump_pending = false;
+    }
+
+    /// 每帧推进一帧搜索预算（REQ-050；百万行不同步扫）。
+    fn advance_search(&mut self, ctx: &egui::Context) {
+        if !self.search_open {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if matches!(
+            doc.scan(),
+            ScanState::Scanning { .. } | ScanState::Failed(_)
+        ) {
+            return;
+        }
+        if self.search_current_col {
+            self.search
+                .set_scope_current_column_only(Some(self.edit.selection().1));
+        } else {
+            self.search.set_scope_current_column_only(None);
+        }
+        // 每帧预算 4096 行（Search::DEFAULT_BUDGET_ROWS），百万行不同步扫完
+        let more = self.search.advance(doc, 4096);
+        if more {
+            ctx.request_repaint();
+        }
+        if self.search_jump_pending && (!self.search.is_scanning() || self.search.count() > 0) {
+            self.search_jump_pending = false;
+            self.jump_search();
+        }
+    }
+
+    /// 命中行 → 显示行（表头不计）。命中在表头里返回 None。
+    fn display_row_for_doc_row(&self, doc_row: usize) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        if doc_row >= doc.row_count() {
+            return None;
+        }
+        let first = usize::from(self.header_row);
+        (doc_row >= first).then(|| doc_row - first)
+    }
+
+    /// 跳到当前命中：选中并滚到可视区；命中的是表头行则跳过。
+    fn jump_search(&mut self) {
+        let count = self.search.count();
+        for _ in 0..count.max(1) {
+            let Some((doc_row, col)) = self.search.current() else {
+                return;
+            };
+            if let Some(display_row) = self.display_row_for_doc_row(doc_row) {
+                self.commit_pending_edit();
+                let _ = self.edit.select(display_row, col);
+                sync_edit_view(&self.edit, &mut self.table);
+                self.table.pending_row = Some(display_row);
+                self.repaint_pending = true;
+                return;
+            }
+            self.search.next();
+        }
+    }
+
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.search_open {
+            return;
+        }
+        // Esc 关闭搜索（搜索框是当前文本输入，优先于单元格 Esc）
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_search();
+            return;
+        }
+        let mut close = false;
+        let mut next = false;
+        let mut prev = false;
+        let mut query_changed = false;
+        let mut case_changed = false;
+        egui::Panel::top("search_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("搜索");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.search_input)
+                        .desired_width(220.0)
+                        .hint_text("关键字"),
+                );
+                if self.search_focus {
+                    resp.request_focus();
+                    self.search_focus = false;
+                }
+                if resp.changed() {
+                    query_changed = true;
+                }
+                if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if ui.ctx().input(|i| i.modifiers.shift) {
+                        prev = true;
+                    } else {
+                        next = true;
+                    }
+                }
+                if ui.checkbox(&mut self.search_case, "区分大小写").changed() {
+                    case_changed = true;
+                }
+                ui.checkbox(&mut self.search_current_col, "仅当前列");
+                ui.separator();
+                if self.search.is_scanning() {
+                    ui.label(format!(
+                        "搜索中… {}/{}",
+                        self.search.scanned_rows(),
+                        self.search.total_rows()
+                    ));
+                } else {
+                    ui.label(format!(
+                        "第 {} / 共 {} 个",
+                        self.search.current_index(),
+                        self.search.count()
+                    ));
+                }
+                if ui.button("上一个").clicked() {
+                    prev = true;
+                }
+                if ui.button("下一个").clicked() {
+                    next = true;
+                }
+                if ui.button("关闭").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if query_changed {
+            self.search.set_query(&self.search_input);
+            self.search_jump_pending = true;
+        }
+        if case_changed {
+            self.search.set_case_sensitive(self.search_case);
+            self.search_jump_pending = true;
+        }
+        if close {
+            self.close_search();
+            return;
+        }
+        if prev {
+            self.search.prev();
+            self.search_jump_pending = false;
+            self.jump_search();
+        }
+        if next {
+            self.search.next();
+            self.search_jump_pending = false;
+            self.jump_search();
         }
     }
 
@@ -1139,8 +1354,26 @@ impl App {
         }
         sync_edit_view(&self.edit, &mut self.table);
         let titles = self.column_titles();
-        self.table
-            .ui(ui, doc, self.header_row, &titles, session, appended);
+        let hits: &[(usize, usize)] = if self.search_open {
+            self.search.hits()
+        } else {
+            &[]
+        };
+        let current_hit = if self.search_open {
+            self.search.current()
+        } else {
+            None
+        };
+        self.table.ui(
+            ui,
+            doc,
+            self.header_row,
+            &titles,
+            session,
+            appended,
+            hits,
+            current_hit,
+        );
     }
 
     /// 列标题：表头开启时取第 1 行；关掉时是「列1 / 列2 …」（REQ-023）。
@@ -1837,7 +2070,10 @@ mod tests {
 
         let original = std::fs::read(&path).unwrap();
         let mut target = std::env::temp_dir();
-        target.push(format!("csv-reader-f3-saveas-out-{}.csv", std::process::id()));
+        target.push(format!(
+            "csv-reader-f3-saveas-out-{}.csv",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&target);
 
         app.save_as_to(target.to_string_lossy().as_ref());
@@ -1888,6 +2124,126 @@ mod tests {
         app.save_as_to("/nonexistent-dir-csv-reader/out.csv");
         assert!(app.save_as_error.is_some());
         assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn scan_search_to_end(app: &mut App) {
+        let ctx = egui::Context::default();
+        for _ in 0..10_000 {
+            app.advance_search(&ctx);
+            if !app.search.is_scanning() {
+                break;
+            }
+        }
+        assert!(!app.search.is_scanning(), "搜索应在预算内扫完");
+    }
+
+    #[test]
+    fn 搜索计数与跳转() {
+        let path = temp_csv("search", "城市,备注\n北京,1\n上海,2\n北京,3\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.open_search();
+        app.search_input = "北京".to_string();
+        app.search.set_query("北京");
+        scan_search_to_end(&mut app);
+
+        assert_eq!(app.search.count(), 2, "数据行里 2 处「北京」");
+        assert_eq!(app.search.current_index(), 1);
+        // 关键字变化后自动跳到第一个命中（显示行 0，列 0）
+        assert_eq!(app.edit.selection(), (0, 0));
+
+        // 下一个命中
+        app.search.next();
+        app.jump_search();
+        assert_eq!(app.edit.selection(), (2, 0), "显示行 2 是第二个「北京」");
+        assert_eq!(app.table.pending_row, Some(2));
+
+        // 上一个回到第一个
+        app.search.prev();
+        app.jump_search();
+        assert_eq!(app.edit.selection(), (0, 0));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 搜索跳过表头命中() {
+        let path = temp_csv("search-header", "城市,备注\n北京,1\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.edit.select(0, 1);
+        // load 会预置 pending_row=Some(0)；这里清掉，才能验证表头命中不滚动
+        app.table.pending_row = None;
+
+        app.open_search();
+        app.search.set_query("城市");
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 1, "表头里有一处「城市」");
+
+        app.jump_search();
+        // 命中在表头行（doc row 0），不可显示 → 不选中、不滚动
+        assert_eq!(app.edit.selection(), (0, 1), "表头命中不应改选中");
+        assert_eq!(app.table.pending_row, None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 编辑后搜索失效重扫() {
+        let path = temp_csv("search-edit", "a\nx\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.open_search();
+        app.search.set_query("new");
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 0);
+
+        // 把数据格改成 new（提交时 commit_cell 会 search.invalidate）
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('n'));
+        app.feed_key(edit::Key::Char('e'));
+        app.feed_key(edit::Key::Char('w'));
+        app.feed_key(edit::Key::Enter);
+        // 搜索只读 Doc：未保存的编辑要等落盘后才会被搜到
+        app.save_now();
+        assert!(app.session.as_ref().map(|s| s.dirty()).unwrap_or(false) == false);
+
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 1, "保存后必须重扫出新的命中");
+        assert_eq!(app.search.current(), Some((1, 0)));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 搜索框显示计数且_ctrl_f_能打开() {
+        let path = temp_csv("search-ui", "a\n北京\n上海\n北京\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        frame_with_key(&mut app, egui::Key::F, egui::Modifiers::COMMAND);
+        assert!(app.search_open, "Ctrl+F 应打开搜索框");
+
+        app.search_input = "北京".to_string();
+        app.search.set_query("北京");
+        scan_search_to_end(&mut app);
+        let (_, texts) = frame(&mut app, egui::vec2(1200.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t == "第 1 / 共 2 个"),
+            "搜索框应显示计数：{texts:?}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

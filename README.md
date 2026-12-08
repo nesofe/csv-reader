@@ -9,12 +9,15 @@ Windows 单文件绿色 exe：打开 **CSV / TSV / TXT / XLSX / XLS / ODS** → 
 
 | 模块 | 状态 |
 | --- | --- |
-| 交叉编译 → Windows exe | ✅ 已验证（5 MB，`PE32+ (GUI) x86-64`，人类真机双击通过） |
-| 数据层：6 格式 / 编码 / 引号内换行 | 🔄 二审中 |
-| 表格显示与导航 | 🔄 适配契约中 |
-| CLI 七命令 | ✅ 已合并，写回与 xlsx 待接线 |
-| 编辑与原子写回 | 🔄 二审中 |
-| 打包与构建脚本 | 🔄 进行中 |
+| 交叉编译 → Windows exe | ✅ 已验证（6.6 MB，`PE32+ (GUI) x86-64`，人类真机双击通过） |
+| 数据层：6 格式 / 编码 / 引号内换行 | ✅ 已合并（含 GBK 稀疏中文回归修复） |
+| 表格显示与导航 | ✅ 已合并（自绘虚拟滚动、列宽、冻结首列、Ctrl+G） |
+| CLI 七命令 | ✅ 已合并（含 `set`/`append`/`selftest` 写回） |
+| 编辑与原子写回 | ✅ 数据层已合并（原子替换、备份、xlsx 类型保真） |
+| 搜索 / 筛选 / 排序 | 🔄 逻辑完成，审查中 |
+| 编辑态与键位 | 🔄 状态机完成，审查中 |
+| UI 接线（搜索/编辑/保存入口） | 🔄 进行中 |
+| 打包与构建脚本 | ✅ 已合并 |
 
 验收状态见 [docs/AC-LEDGER.md](docs/AC-LEDGER.md)，决策与理由见 [docs/DECISIONS.md](docs/DECISIONS.md)，需求单见 [REQ.md](REQ.md)。
 
@@ -30,6 +33,10 @@ bash scripts/package.sh            # 产出 dist/csv-reader-<版本>-win64.zip
 ```
 
 `build-win.sh` 会先检查 mingw-w64 是否存在，缺失时给中文提示并非零退出。
+
+> **打包脚本钉死了样本**：`package.sh` 的样本路径写死为开发机上的 10 万行生成样本，
+> 并校验行数、特征字段与 sha256。改动样本必须同时改脚本并重新审查——
+> 这是为了防止真实业务数据被误打进公开的发行包。
 
 > 注意：仅靠 Rust 自带的 self-contained CRT **不够**——它只有 `crt2.o` / `dllcrt2.o`，
 > 缺少 `msvcrt` / `mingw32` / `kernel32` 等 import lib，必须装 mingw-w64。

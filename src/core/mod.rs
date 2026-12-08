@@ -402,6 +402,11 @@ impl Doc {
         if self.workbook.is_some() {
             return Err(CoreError::Unsupported("Excel 工作簿没有分隔符概念".into()));
         }
+        if self.map.is_none() && !self.enc.is_utf16() {
+            return Err(CoreError::Internal(
+                "文件当前未映射，请先 remap() 再切换分隔符".into(),
+            ));
+        }
         if !delim.is_ascii() || matches!(delim, '\r' | '\n' | '\0') {
             return Err(CoreError::Unsupported(
                 "分隔符必须是单个 ASCII 字符（例如 , ; Tab |）".into(),
@@ -839,6 +844,24 @@ mod tests {
     }
 
     #[test]
+    fn gbk_with_sparse_chinese_stays_gbk() {
+        // 回归：ASCII 占绝大多数、只有少量中文的 GBK 不能被 lossy UTF-8 规则抢走。
+        let mut text = String::from("编号,姓名,城市,金额,日期,备注\n");
+        for i in 0..200 {
+            text.push_str(&format!(
+                "{i},user{i:06},成都,{}.56,2026-07-21,\n",
+                10000 + i
+            ));
+        }
+        let (gbk, _, _) = encoding_rs::GBK.encode(&text);
+        let (_t, d) = open("gbk_sparse.csv", &gbk);
+        assert_eq!(d.encoding(), "GBK");
+        assert_eq!(d.page(0, 1)[0][0], "编号");
+        assert_eq!(d.page(1, 1)[0][2], "成都");
+        assert_eq!(d.row_count(), 201);
+    }
+
+    #[test]
     fn utf8_bom_stripped_and_tsv_forced_tab() {
         let mut bom = vec![0xEF, 0xBB, 0xBF];
         bom.extend_from_slice(b"a,b\n1,2\n");
@@ -910,6 +933,8 @@ mod tests {
 
         d.unmap();
         assert_eq!(d.row_count(), rows_before, "unmap 不能丢行数");
+        // unmap 期间没有 mmap，切分隔符必须报错，不能悄悄清空行/列。
+        assert!(d.set_delimiter(';').is_err());
 
         // 模拟写回：临时文件写同样的字节，再 rename 覆盖原文件。
         // Windows 上如果 mmap 未释放，这一步会 ERROR_ACCESS_DENIED。

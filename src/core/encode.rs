@@ -80,18 +80,25 @@ pub fn detect(bytes: &[u8]) -> Enc {
 
     let head = &bytes[..bytes.len().min(64 * 1024)];
 
-    let (utf8_valid, utf8_invalid) = utf8_stats(head);
-    let utf8_ok = utf8_invalid == 0;
+    let stats = utf8_stats(head);
+    let utf8_ok = stats.invalid == 0;
     if let Some(e) = utf16_hint(head, utf8_ok) {
         return e;
     }
     if utf8_ok {
         return Enc::Utf8;
     }
-    // 只有少数坏字节的 UTF-8 仍按 UTF-8 解码（lossy，坏字节显示成 �），
+    // 只有少数坏字节的 UTF-8 仍按 UTF-8 lossy 解码（坏字节显示成 �），
     // 不能因为一个坏字节就把整表判成 Latin-1 导致中文全乱。
-    let total = utf8_valid + utf8_invalid;
-    if total > 0 && utf8_valid * 10 >= total * 9 {
+    // 但 GBK 文件里 ASCII 占比高时，合法 UTF-8 部分往往也是 ASCII，
+    // 少量“合法”高字节只是 GBK 字节偶然凑出的非中文符号；因此要求
+    // 合法部分里确实有中文，且中文占合法非 ASCII 字符的多数，才走 lossy。
+    let total = stats.valid + stats.invalid;
+    if total > 0
+        && stats.valid * 10 >= total * 9
+        && stats.cjk >= 2
+        && stats.cjk * 2 >= stats.nonascii
+    {
         return Enc::Utf8;
     }
     if gbk_looks_valid(head) {
@@ -101,34 +108,72 @@ pub fn detect(bytes: &[u8]) -> Enc {
     }
 }
 
-/// 统计前缀里合法 / 非法 UTF-8 字节数；结尾被截断的多字节字符算合法。
-fn utf8_stats(head: &[u8]) -> (usize, usize) {
+struct Utf8Stats {
+    valid: usize,
+    invalid: usize,
+    /// 合法部分里 U+0080 以上的字符数。
+    nonascii: usize,
+    /// 合法部分里中日韩字符数（含假名、谚文）。
+    cjk: usize,
+}
+
+/// 统计前缀里的合法 / 非法 UTF-8 字节；结尾被截断的多字节字符算合法。
+fn utf8_stats(head: &[u8]) -> Utf8Stats {
     let mut pos = 0usize;
-    let mut valid = 0usize;
-    let mut invalid = 0usize;
+    let mut stats = Utf8Stats {
+        valid: 0,
+        invalid: 0,
+        nonascii: 0,
+        cjk: 0,
+    };
     while pos < head.len() {
         match std::str::from_utf8(&head[pos..]) {
-            Ok(_) => {
-                valid += head.len() - pos;
+            Ok(s) => {
+                stats.valid += head.len() - pos;
+                count_chars(s, &mut stats);
                 break;
             }
             Err(e) => {
-                valid += e.valid_up_to();
+                let good = &head[pos..pos + e.valid_up_to()];
+                stats.valid += good.len();
+                if let Ok(s) = std::str::from_utf8(good) {
+                    count_chars(s, &mut stats);
+                }
                 match e.error_len() {
                     Some(n) => {
-                        invalid += n;
+                        stats.invalid += n;
                         pos += e.valid_up_to() + n;
                     }
                     None => {
                         // 取样在字符中间截断，余下字节不当作错误。
-                        valid += head.len() - (pos + e.valid_up_to());
+                        stats.valid += head.len() - (pos + e.valid_up_to());
                         break;
                     }
                 }
             }
         }
     }
-    (valid, invalid)
+    stats
+}
+
+fn count_chars(s: &str, stats: &mut Utf8Stats) {
+    for c in s.chars() {
+        if (c as u32) >= 0x80 {
+            stats.nonascii += 1;
+            if is_cjk(c) {
+                stats.cjk += 1;
+            }
+        }
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    let o = c as u32;
+    (0x4E00..=0x9FFF).contains(&o)
+        || (0x3400..=0x4DBF).contains(&o)
+        || (0x20000..=0x2FA1F).contains(&o)
+        || (0x3040..=0x30FF).contains(&o)
+        || (0xAC00..=0xD7AF).contains(&o)
 }
 
 /// 无 BOM 的 UTF-16 靠“一半字节恒为零”判断：ASCII 字符的高字节为零。

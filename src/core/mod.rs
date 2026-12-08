@@ -372,7 +372,9 @@ impl Doc {
                 "Excel 工作簿的编码由文件格式决定，不能手动切换".into(),
             ));
         }
-        if self.map.is_none() && !self.enc.is_utf16() {
+        if self.map.is_none() {
+            // UTF-16 文档 unmap 后 text 只有解码后的副本，没有原始字节可重解；
+            // 任何编码切换都必须先 remap()，否则会把行数清空。
             return Err(CoreError::Internal(
                 "文件当前未映射，请先 remap() 再切换编码".into(),
             ));
@@ -959,6 +961,26 @@ mod tests {
         d.remap();
         assert_eq!(d.page(1, 1)[0], vec!["9".to_string(), "8".into()]);
         drop(t);
+    }
+
+    #[test]
+    fn encoding_switch_requires_remap_after_unmap() {
+        let src = "a,b\n\"x\ny\",2\n3,4\n";
+        let mut le = vec![0xFF, 0xFE];
+        for u in src.encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        let (_t, mut d) = open("u16_unmap.csv", &le);
+        let rows = d.row_count();
+        d.unmap();
+        assert!(
+            d.set_encoding(Enc::Utf8).is_err(),
+            "unmap 期间切编码必须报错"
+        );
+        assert_eq!(d.row_count(), rows, "失败的切换不能改行数");
+        d.remap();
+        assert_eq!(d.row_count(), rows);
+        assert_eq!(d.page(1, 1)[0][0], "x\ny");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! 七个命令里除 `bench` 外的六个。
 //!
-//! 只通过 `core::Doc` 取数；`set` / `append` 的落盘、`inspect` 的编码/sheet
-//! 切换等 core 尚未提供的 API，一律给中文提示并映射退出码 6，不自己读文件。
+//! 只通过 `core::Doc` 取数；编码/sheet 切换与 xlsx 就绪等待已走 core。
+//! `set` / `append` 的真实落盘等 write F5/F6，在那之前给中文提示并返回 6。
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::address::CellAddr;
 use super::json::{jarr, jdelim, jstr};
 use super::{delim_label, fmt_size, open_doc, usage_error, CliError};
-use crate::core::{split_row, Doc};
+use crate::core::{split_row, Doc, Enc};
 
 const INFO_USAGE: &str = "csv-reader info <文件> [--json]";
 const SHEETS_USAGE: &str = "csv-reader sheets <文件> [--json]";
@@ -41,11 +41,7 @@ fn parse_file_opt_json(args: &[String], usage: &str) -> Result<(String, bool), C
 pub fn info(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, INFO_USAGE)?;
     let d = open_doc(&path)?;
-    // TODO(接线 1): xlsx/xls/ods 打开后先 doc.wait_ready()?（失败原样上抛 → exit 3，
-    // 坏 xlsx 不许打印「0 行」的假成功）；就绪前 row_count()/sheet 数无效。
-    let size = fs::metadata(d.path())
-        .map(|m| m.len())
-        .map_err(|e| CliError::Internal(format!("读取文件大小时失败：{e}")))?;
+    let size = d.file_size();
 
     if json {
         println!(
@@ -75,8 +71,7 @@ pub fn info(args: &[String]) -> Result<(), CliError> {
 pub fn sheets(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, SHEETS_USAGE)?;
     let d = open_doc(&path)?;
-    // TODO(接线 1): xlsx/xls/ods 先 doc.wait_ready()?（失败 exit 3）；真实 sheet 名用
-    // doc.sheet_names()，就绪前 sheets() 是文件名占位。
+    // open_doc 已 wait_ready；core 的 sheets() 在就绪后返回 OnceLock 里的真实名。
     let list = d.sheets();
 
     if json {
@@ -193,70 +188,50 @@ fn norm_enc(s: &str) -> String {
     s.to_ascii_lowercase().replace(['-', '_', ' '], "")
 }
 
-// TODO(接线 3): core 提供 set_encoding_name() 后真正切换编码，并删掉下面的 6 兜底。
-/// `--encoding` 目前只能校验：core（F2）还没有切换编码的 API。
-fn ensure_encoding(d: &Doc, requested: &str) -> Result<(), CliError> {
+/// `--encoding`：显式指定时走 core 的 `set_encoding_name()`；auto 保持自动识别。
+/// 未知编码名是用法错（1）；工作簿的编码由格式决定，不接受手动指定。
+fn apply_encoding(d: &mut Doc, requested: &str) -> Result<(), CliError> {
     let req = requested.trim();
-    if req.is_empty() {
+    if req.is_empty() || matches!(norm_enc(req).as_str(), "auto" | "detect") {
         return Ok(());
     }
-    let norm = norm_enc(req);
-    let detected = d.encoding();
-    let det = norm_enc(detected);
-    let matched = match norm.as_str() {
-        "auto" | "detect" => true,
-        "utf8" => det == "utf8",
-        "utf8bom" => det == "utf8bom",
-        "gbk" | "gb2312" | "gb18030" => det == "gbk",
-        // 需求里有、但 core 尚未实现识别/切换的编码
-        "latin1" | "utf16le" | "utf16be" => false,
-        _ => {
-            return Err(usage_error(format!(
-                "未知编码：{requested}（可选：auto / utf-8 / utf-8-bom / gbk / gb18030）"
-            )))
-        }
-    };
-    if matched {
-        Ok(())
-    } else {
-        Err(CliError::Internal(format!(
-            "编码切换尚未由 core 提供（F2）：请求 {requested}，当前自动识别为 {detected}。本次未输出内容。"
-        )))
+    if Enc::from_name(req).is_none() {
+        return Err(usage_error(format!(
+            "未知编码：{requested}（可选：auto / utf-8 / utf-8-bom / gbk / gb18030 / utf-16le / utf-16be / latin-1）"
+        )));
     }
+    if d.is_workbook() {
+        return Err(usage_error(format!(
+            "Excel 工作簿的编码由文件格式决定，不能指定 --encoding {requested}"
+        )));
+    }
+    d.set_encoding_name(req)?;
+    Ok(())
 }
 
-// TODO(接线 2): core 提供 select_sheet() 后在这里真正切换；找不到 sheet 仍回 1。
-/// `--sheet` 目前只能校验：core（F2）还没有 `select_sheet`。
-fn ensure_sheet(d: &Doc, requested: &str) -> Result<(), CliError> {
-    let list = d.sheets();
-    let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
-    match list.iter().position(|s| s.name == requested) {
-        Some(0) => Ok(()),
-        Some(_) => Err(CliError::Internal(format!(
-            "sheet 切换尚未由 core 提供（F2）：请求「{requested}」。现有 sheet：{}",
-            names.join("、")
-        ))),
-        // 名字不存在属参数/取值错误，按 REQ-091 回 1；只有地址越界这类数据校验才回 4。
-        None => Err(CliError::Usage(format!(
+/// `--sheet`：按名称定位后调 core 的 `select_sheet(i)`；名字不存在回 1。
+fn select_sheet_by_name(d: &mut Doc, requested: &str) -> Result<(), CliError> {
+    let names: Vec<String> = d.sheets().iter().map(|s| s.name.clone()).collect();
+    let Some(idx) = names.iter().position(|n| n == requested) else {
+        return Err(usage_error(format!(
             "找不到 sheet：「{requested}」。现有 sheet：{}",
             if names.is_empty() {
                 "（无）".to_string()
             } else {
                 names.join("、")
             }
-        ))),
-    }
+        )));
+    };
+    d.select_sheet(idx)?;
+    Ok(())
 }
 
 pub fn inspect(args: &[String]) -> Result<(), CliError> {
     let (path, o) = parse_inspect(args)?;
-    let d = open_doc(&path)?;
-    // TODO(接线 1/2/3): xlsx/xls/ods 先 doc.wait_ready()?（失败原样上抛 → exit 3，
-    // 不许打印 0 行）；--sheet 调 select_sheet(i)，--encoding 调 set_encoding_name()，
-    // 接好后删掉 ensure_sheet/ensure_encoding 的 6 兜底。
-    ensure_encoding(&d, o.encoding.as_deref().unwrap_or("auto"))?;
+    let mut d = open_doc(&path)?;
+    apply_encoding(&mut d, o.encoding.as_deref().unwrap_or("auto"))?;
     if let Some(name) = &o.sheet {
-        ensure_sheet(&d, name)?;
+        select_sheet_by_name(&mut d, name)?;
     }
 
     let total_rows = d.row_count();
@@ -274,9 +249,10 @@ pub fn inspect(args: &[String]) -> Result<(), CliError> {
         })
         .collect();
     let shown_cols = preview.iter().map(|r| r.len()).max().unwrap_or(0);
+    let active = d.active_sheet();
     let sheet_name = d
         .sheets()
-        .first()
+        .get(active)
         .map(|s| s.name.clone())
         .unwrap_or_default();
 

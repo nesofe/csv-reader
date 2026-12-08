@@ -1,10 +1,10 @@
 //! `bench`：只输出四项数字，不判定通过与否（REQ-045 / REQ-090）。
 //!
 //! 口径：
-//! - 首屏可交互耗时 = `Doc::open` + 首页 `page(0, 50)` 的墙钟时间；
-//! - 全量索引耗时 = `Doc::open`。CSV/TSV/TXT 的索引在 open 内同步建完，
-//!   core 目前没有单独暴露「建索引」或后台 `scan()` 完成事件；等 F1/F2 提供
-//!   `scan()` 进度后，这里改为等待扫描完成的时间。
+//! - 首屏可交互耗时 = `Doc::open` + `wait_ready()` + 首页 `page(0, 50)`；
+//! - 全量索引耗时 = `Doc::open` + `wait_ready()`。CSV 的索引在 open 内同步建完，
+//!   `wait_ready()` 立即返回；xlsx/xls/ods 的整表解析在后台线程，`wait_ready()`
+//!   阻塞到就绪，这段才是真实的全量索引耗时。
 //! - 峰值内存 = 进程峰值工作集（Linux 读 `/proc/self/status` 的 `VmHWM`，
 //!   Windows 调 `K32GetProcessMemoryInfo`），包含索引。
 //! - 随机跳转 P95 = 200 个确定性随机行的 `page(row, 1)` 延迟的 95 分位。
@@ -33,12 +33,17 @@ pub fn bench(args: &[String]) -> Result<(), CliError> {
     let t = Instant::now();
     let d = Doc::open(Path::new(&file)).map_err(CliError::Open)?;
     let open_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    // xlsx 必须等后台解析完成，否则 row_count() 是 0、后续四项数字全无意义。
+    let t = Instant::now();
+    d.wait_ready()?;
+    let ready_ms = t.elapsed().as_secs_f64() * 1000.0;
     let total = d.row_count();
 
     let t = Instant::now();
     let _ = d.page(0, total.min(50));
-    let first_ms = open_ms + t.elapsed().as_secs_f64() * 1000.0;
-    let index_ms = open_ms;
+    let first_ms = open_ms + ready_ms + t.elapsed().as_secs_f64() * 1000.0;
+    let index_ms = open_ms + ready_ms;
 
     // 确定性 LCG，保证每次跑的随机样本一致，方便对比。
     let samples = total.min(200);

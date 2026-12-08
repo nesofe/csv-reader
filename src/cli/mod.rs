@@ -4,23 +4,20 @@
 //! 退出码按 REQ-091：0 成功 / 1 用法 / 2 不可读 / 3 格式或损坏 /
 //! 4 数据校验 / 5 写盘 / 6 内部。
 //!
-//! ## 接线清单（等 core F1/F2、write F5/F6 合进 main 后逐项做，做完删掉对应项）
+//! ## 接线清单（core F1/F2 已接；等 write F5/F6 合进 main 后做剩下两项）
 //!
-//! 1. xlsx/xls/ods 就绪：`info` / `sheets` / `inspect` 在 `Doc::open` 后必须先
-//!    `doc.wait_ready()`。就绪前 `row_count()` 是 0、`sheets()` 只是「文件名」
-//!    占位；真实 sheet 名要从 `doc.sheet_names()` 取。
-//! 2. sheet 切换：`inspect --sheet 名称` 定位下标后调 `doc.select_sheet(i)`，
-//!    然后删掉 `ensure_sheet()` 里「尚未由 core 提供」的 6 兜底。
-//! 3. 编码切换：`inspect --encoding 名称` 调 `doc.set_encoding_name(名称)`，
-//!    然后删掉 `ensure_encoding()` 里「尚未由 core 提供」的 6 兜底。
+//! 已完成（core a4baba6）：
+//! - `open_doc()` 统一 `Doc::open` 后 `wait_ready()?`；坏 xlsx 原样上抛 →
+//!   `CliError::Open` → exit 3，绝不打印「0 行」的假成功。
+//! - `sheets()` 直接用 core OnceLock 的真实名（无需 `sync_sheets()`）；
+//!   `inspect --sheet` 走 `select_sheet(i)`；`--encoding` 走 `set_encoding_name()`。
+//!
+//! 待接（write F5/F6）：
 //! 4. 写回：`set` / `append` 校验通过后接 `write::EditSession` 落盘；删掉命令
 //!    末尾「写回能力尚未由 core 提供」的 6 兜底。写失败必须走 `WriteError` → 5
 //!    （AC-59a：写盘失败 = 5；留着 6 会和验收冲突）。
 //! 5. `selftest`：备份、写回往返改成真跑（临时文件→写回→回读校验），删掉现在
 //!    硬编码的 `fail(...)`。
-//!
-//! 当前已知缺口与本清单一一对应：写回（4）、非默认 sheet 与编码切换（2/3）、
-//! selftest 备份与写回（5）都要等对应模块合入后再接，现在不要自己实现。
 
 mod address;
 mod bench;
@@ -30,7 +27,7 @@ mod json;
 use std::fmt;
 use std::path::Path;
 
-use crate::core::{Doc, OpenError};
+use crate::core::{CoreError, Doc, OpenError};
 
 pub const USAGE: &str = "\
 csv-reader · Windows 表格阅读器
@@ -44,6 +41,7 @@ csv-reader · Windows 表格阅读器
         --cols N          预览列数（默认全部）
         --sheet 名称       选择 sheet（多 sheet 文件）
         --encoding 编码    指定编码：auto / utf-8 / utf-8-bom / gbk / gb18030
+                           / utf-16le / utf-16be / latin-1
         --json            输出 JSON，非 ASCII 一律 \\uXXXX 转义
   csv-reader set <文件> --cell B7=值 [--dry-run]   修改一个单元格
         --dry-run         只报告将要改什么，不写盘（文件哈希不变）
@@ -117,13 +115,29 @@ impl From<OpenError> for CliError {
     }
 }
 
+impl From<CoreError> for CliError {
+    fn from(e: CoreError) -> Self {
+        match e {
+            CoreError::BadAddress(m) => CliError::Validation(m),
+            CoreError::Unsupported(m) => CliError::Open(OpenError::Unsupported(m)),
+            CoreError::Internal(m) => CliError::Internal(m),
+        }
+    }
+}
+
 pub fn usage_error(msg: impl Into<String>) -> CliError {
     CliError::Usage(msg.into())
 }
 
 /// 唯一的打开入口。UI 与 CLI 同走 core。
+///
+/// `wait_ready()` 对所有命令统一生效：CSV 立即 Ok；xlsx/xls/ods 阻塞到后台
+/// 解析完成（core 内有 120s 超时，失败/超时返回 Err）。这样 `info` / `sheets` /
+/// `inspect` 不可能在未就绪时读到 0 行并假成功。
 pub fn open_doc(path: &str) -> Result<Doc, CliError> {
-    Ok(Doc::open(Path::new(path))?)
+    let d = Doc::open(Path::new(path))?;
+    d.wait_ready()?;
+    Ok(d)
 }
 
 /// 分隔符的人类可读名（终端展示用；JSON 里仍输出原字符）。

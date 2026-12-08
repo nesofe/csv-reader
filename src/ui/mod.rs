@@ -93,6 +93,10 @@ pub struct App {
     edit_text: String,
     /// 进入编辑后请求一次焦点
     edit_focus: bool,
+    /// 「打开文件」路径弹窗；Some = 打开
+    open_dialog: Option<String>,
+    open_focus: bool,
+    open_error: Option<String>,
 }
 
 /// 一次视图重算的结果（Doc 原始行号 + 通过筛选的追加行下标）。
@@ -255,6 +259,9 @@ impl Default for App {
             filter_dialog: None,
             edit_text: String::new(),
             edit_focus: false,
+            open_dialog: None,
+            open_focus: false,
+            open_error: None,
         }
     }
 }
@@ -347,6 +354,7 @@ impl App {
         self.close_confirm_window(ui);
         self.save_as_window(ui);
         self.filter_window(ui);
+        self.open_window(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -1312,6 +1320,73 @@ impl App {
         self.filter_dialog = Some(dialog);
     }
 
+    /// 「打开文件」路径弹窗（零依赖，替代系统文件对话框）。
+    fn open_window(&mut self, ui: &mut egui::Ui) {
+        let Some(mut path) = self.open_dialog.clone() else {
+            return;
+        };
+        let mut open = false;
+        let mut cancel = false;
+        egui::Window::new("打开文件")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label("输入文件路径（支持 csv / tsv / txt / xlsx / xls / ods）：");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut path)
+                        .desired_width(440.0)
+                        .hint_text("例如 C:\\data\\a.csv"),
+                );
+                if self.open_focus {
+                    resp.request_focus();
+                    self.open_focus = false;
+                }
+                if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                    open = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("打开").clicked() {
+                        open = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(err) = &self.open_error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
+            });
+        self.open_dialog = Some(path.clone());
+        if cancel {
+            self.open_dialog = None;
+            self.open_error = None;
+            return;
+        }
+        if open {
+            match self.open_path(&path) {
+                Ok(()) => {
+                    self.open_dialog = None;
+                    self.open_error = None;
+                }
+                Err(message) => self.open_error = Some(message),
+            }
+        }
+    }
+
+    /// 从路径打开文件；错误返回中文文案（同时 `load` 会写进 `self.error`）。
+    fn open_path(&mut self, raw: &str) -> Result<(), String> {
+        let path = raw.trim();
+        if path.is_empty() {
+            return Err("请输入文件路径".to_string());
+        }
+        self.load(path.to_string());
+        match &self.error {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
+    }
+
     fn filter_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut dialog) = self.filter_dialog.take() else {
             return;
@@ -1611,10 +1686,14 @@ impl App {
         let mut changed = false;
         let mut append_clicked = false;
         let mut clear_filters = false;
+        let mut open_clicked = false;
         let mut clear_sort = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
+                if ui.button("打开文件…").clicked() {
+                    open_clicked = true;
+                }
                 ui.separator();
                 match &self.doc {
                     Some(d) => {
@@ -1713,6 +1792,11 @@ impl App {
                 ui.colored_label(ERR_COLOR, err);
             }
         });
+        if open_clicked {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
         if append_clicked {
             self.append_row();
         }
@@ -1758,7 +1842,7 @@ impl App {
         };
 
         match scan {
-            ScanUi::Blank => blank_state(ui),
+            ScanUi::Blank => self.blank_state(ui),
             ScanUi::Scanning { path, done, total } => {
                 let mut cancel = false;
                 ui.vertical_centered(|ui| {
@@ -2193,13 +2277,25 @@ fn collect_edit_keys(ctx: &egui::Context) -> Vec<edit::Key> {
     keys
 }
 
-fn blank_state(ui: &mut egui::Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(120.0);
-        ui.heading("csv-reader");
-        ui.label("没有打开的文件");
-        ui.label("用命令行参数指定文件，或把 csv 放到 exe 同目录并命名为 sample.csv");
-    });
+impl App {
+    /// 空白状态：必须有一个能点的「打开文件」入口（REQ-011）。
+    fn blank_state(&mut self, ui: &mut egui::Ui) {
+        let mut open = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(120.0);
+            ui.heading("csv-reader");
+            ui.label("没有打开的文件");
+            if ui.button("打开文件…").clicked() {
+                open = true;
+            }
+            ui.label("也可以把文件路径作为命令行参数，或把 csv 放到 exe 同目录并命名为 sample.csv");
+        });
+        if open {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3269,6 +3365,29 @@ mod tests {
             .filter(|t| ["date", "banana", "apple"].contains(t))
             .collect();
         assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 打开文件入口与路径校验() {
+        // 空白界面必须有可点的「打开文件」
+        let mut blank = App::default();
+        let (_, texts) = frame(&mut blank, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("打开文件")),
+            "空白窗口应有打开文件入口：{texts:?}"
+        );
+
+        assert!(blank.open_path("   ").is_err(), "空路径应报错");
+        let err = blank.open_path("/definitely/not/here.csv").unwrap_err();
+        assert!(!err.is_empty(), "不存在应给中文原因：{err}");
+        assert!(blank.doc.is_none());
+
+        let path = temp_csv("open", "a,b\n1,2\n");
+        assert!(blank.open_path(path.to_string_lossy().as_ref()).is_ok());
+        assert!(blank.doc.is_some());
+        assert_eq!(blank.doc.as_ref().unwrap().row_count(), 2);
 
         let _ = std::fs::remove_file(&path);
     }

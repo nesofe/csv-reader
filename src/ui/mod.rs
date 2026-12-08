@@ -67,6 +67,10 @@ pub struct App {
     close_confirm: bool,
     /// 用户已确认关闭，别再次拦截
     allow_close: bool,
+    /// 另存为弹窗的路径输入；Some 表示弹窗打开
+    save_as: Option<String>,
+    /// 另存为的错误提示（中文）
+    save_as_error: Option<String>,
 }
 
 /// 关窗弹窗的三个选择。
@@ -182,6 +186,8 @@ impl Default for App {
             last_title: String::new(),
             close_confirm: false,
             allow_close: false,
+            save_as: None,
+            save_as_error: None,
         }
     }
 }
@@ -211,6 +217,8 @@ impl App {
                 self.save_notice = None;
                 self.edit = edit::EditState::new(0, 0);
                 self.last_title.clear();
+                self.save_as = None;
+                self.save_as_error = None;
                 self.doc = Some(d);
             }
             Err(e) => {
@@ -244,6 +252,7 @@ impl App {
             self.goto_window(ui);
         }
         self.close_confirm_window(ui);
+        self.save_as_window(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -359,6 +368,126 @@ impl App {
         }
     }
 
+    /// 打开另存为弹窗，默认建议一个不覆盖原文件的路径。
+    fn open_save_as(&mut self) {
+        let suggested = self
+            .doc
+            .as_ref()
+            .map(|doc| {
+                let path = doc.path();
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "另存".to_string());
+                let ext = path
+                    .extension()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.ext.clone());
+                let mut name = format!("{stem}-另存.{ext}");
+                if let Some(dir) = path.parent() {
+                    name = dir.join(name).display().to_string();
+                }
+                name
+            })
+            .unwrap_or_default();
+        self.save_as = Some(suggested);
+        self.save_as_error = None;
+    }
+
+    fn save_as_window(&mut self, ui: &mut egui::Ui) {
+        let Some(mut path) = self.save_as.clone() else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("另存为")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label("存到新路径；原文件不会被修改。");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut path)
+                        .desired_width(420.0)
+                        .hint_text("完整路径，例如 C:\\tmp\\out.csv"),
+                );
+                if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        submit = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(err) = &self.save_as_error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
+            });
+        self.save_as = Some(path.clone());
+        if cancel {
+            self.save_as = None;
+            self.save_as_error = None;
+            return;
+        }
+        if submit {
+            self.save_as_to(&path);
+        }
+    }
+
+    /// 另存到指定路径：原文件一字节不动（REQ-064），成功后切换到新文件。
+    fn save_as_to(&mut self, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            self.save_as_error = Some("请输入要保存到的路径".to_string());
+            return;
+        }
+        let mut target = PathBuf::from(raw);
+        // 会话按原格式写回，扩展名必须一致，否则会出现「后缀是 tsv、内容是 csv」
+        match target.extension().and_then(|e| e.to_str()) {
+            None => {
+                target.set_extension(self.ext.clone());
+            }
+            Some(ext) if ext.eq_ignore_ascii_case(&self.ext) => {}
+            Some(ext) => {
+                self.save_as_error = Some(format!(
+                    "另存为请使用与原文件相同的扩展名 .{}（当前输入 .{ext}）",
+                    self.ext
+                ));
+                return;
+            }
+        }
+        if self.session.is_none() {
+            self.save_as_error = Some("没有可保存的修改".to_string());
+            return;
+        }
+
+        if let Some(doc) = self.doc.as_mut() {
+            doc.unmap();
+        }
+        let result = match self.session.as_mut() {
+            Some(session) => session.save(Some(&target)),
+            None => return,
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.remap();
+        }
+
+        match result {
+            Ok(report) => {
+                self.save_notice = Some(SaveNotice::from_report(report));
+                self.save_as = None;
+                self.save_as_error = None;
+                self.repaint_pending = true;
+                // 切换到新文件（标题/内容都跟着新文件）
+                self.reload_path(target);
+            }
+            Err(err) => self.save_as_error = Some(err.to_string()),
+        }
+    }
+
     /// 保存当前编辑会话：unmap → save → remap（Windows 上漏了 unmap 会「改了但存不上」）。
     ///
     /// 没有会话时不会为了「无改动」去建会话（文本文件建会话要全量快照）；
@@ -427,6 +556,7 @@ impl App {
             (notice.warnings.len() as f32 * 22.0).min((max_height - base_height).max(0.0));
         let min_height = (base_height + warn_height).min(max_height);
         let mut dismiss = false;
+        let mut save_as_clicked = false;
         egui::Panel::bottom("save_notice")
             .min_size(min_height)
             .show(ui, |ui| {
@@ -434,7 +564,12 @@ impl App {
                 match &notice.error {
                     Some(err) => {
                         ui.colored_label(ERR_COLOR, format!("保存失败：{err}"));
-                        ui.label("原有改动仍保留在界面上，可重试（Ctrl+S）。");
+                        ui.horizontal(|ui| {
+                            ui.label("原有改动仍保留在界面上，可重试（Ctrl+S）；或另存到别处：");
+                            if ui.button("另存为…").clicked() {
+                                save_as_clicked = true;
+                            }
+                        });
                     }
                     None => {
                         ui.horizontal(|ui| {
@@ -463,6 +598,9 @@ impl App {
                     dismiss = true;
                 }
             });
+        if save_as_clicked {
+            self.open_save_as();
+        }
         if dismiss {
             self.save_notice = None;
         }
@@ -750,9 +888,20 @@ impl App {
         let Some(path) = self.doc.as_ref().map(|doc| doc.path().to_path_buf()) else {
             return;
         };
+        self.reload_path(path);
+    }
+
+    /// 重开到指定路径（另存为成功后切换过去）。
+    fn reload_path(&mut self, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         let (sel_row, sel_col) = self.edit.selection();
         match Doc::open(&path) {
             Ok(doc) => {
+                self.ext = ext;
                 let ncols = doc.col_count();
                 let rows = table::display_rows(doc.row_count(), self.header_row);
                 self.doc = Some(doc);
@@ -1672,6 +1821,73 @@ mod tests {
 
         app.feed_key(edit::Key::Char('x'));
         assert!(app.is_dirty(), "编辑缓冲有改动应算未保存");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 另存为不改原文件且新文件有改动() {
+        let path = temp_csv("saveas", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut target = std::env::temp_dir();
+        target.push(format!("csv-reader-f3-saveas-out-{}.csv", std::process::id()));
+        let _ = std::fs::remove_file(&target);
+
+        app.save_as_to(target.to_string_lossy().as_ref());
+        assert!(
+            app.save_as_error.is_none(),
+            "另存为应成功：{:?}",
+            app.save_as_error
+        );
+        // REQ-064 核心：原文件一字节不动
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "另存为绝不能修改原文件"
+        );
+        // 新文件是改后的内容
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("9,2"), "新文件应包含改动：{text:?}");
+        // 会话切到新文件
+        assert_eq!(app.doc.as_ref().unwrap().path(), target.as_path());
+        assert!(app.session.is_none());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn 另存为校验路径与扩展名() {
+        let path = temp_csv("saveas-bad", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter);
+        let original = std::fs::read(&path).unwrap();
+
+        // 空路径
+        app.save_as_to("   ");
+        assert!(app.save_as_error.as_deref().unwrap_or("").contains("路径"));
+
+        // 扩展名不一致：拒绝，且原文件不动
+        app.save_as_to("/tmp/csv-reader-f3-saveas-x.tsv");
+        let err = app.save_as_error.clone().unwrap_or_default();
+        assert!(err.contains("扩展名"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // 写盘失败（目录不存在）：错误保留，原文件不动
+        app.save_as_to("/nonexistent-dir-csv-reader/out.csv");
+        assert!(app.save_as_error.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
 
         let _ = std::fs::remove_file(&path);
     }

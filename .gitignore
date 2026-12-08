@@ -14,3 +14,7 @@
 .DS_Store
 Thumbs.db
 *.swp
+
+# 人类提供的真实样本：绝不入库（仓库是公开的）
+/samples/real-*
+/samples/*.private.*

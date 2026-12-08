@@ -24,6 +24,8 @@ cargo build --release --target "$TARGET"
 
 [[ -f "$EXE" ]] || die "编译成功但没找到 $EXE"
 mkdir -p "$DIST"
+# 先删目标再复制：若 dist/csv-reader.exe 被换成符号链接，cp 会顺着链接写穿到外部文件。
+rm -f "$DIST/csv-reader.exe"
 cp "$EXE" "$DIST/csv-reader.exe"
 
 SIZE="$(stat -c%s "$DIST/csv-reader.exe")"

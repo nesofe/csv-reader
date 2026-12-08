@@ -1,7 +1,8 @@
 //! 七个命令里除 `bench` 外的六个。
 //!
 //! 只通过 `core::Doc` 取数；编码/sheet 切换与 xlsx 就绪等待已走 core。
-//! `set` / `append` 的真实落盘等 write F5/F6，在那之前给中文提示并返回 6。
+//! `set` / `append` 通过 `write::EditSession` 落盘（unmap → save → remap），
+//! `SaveReport.warnings` 一律打到 stderr。
 
 use std::fs;
 use std::path::Path;
@@ -11,6 +12,7 @@ use super::address::CellAddr;
 use super::json::{jarr, jdelim, jstr};
 use super::{delim_label, fmt_size, open_doc, usage_error, CliError};
 use crate::core::{split_row, Doc, Enc};
+use crate::write::{EditSession, SaveReport};
 
 const INFO_USAGE: &str = "csv-reader info <文件> [--json]";
 const SHEETS_USAGE: &str = "csv-reader sheets <文件> [--json]";
@@ -344,7 +346,7 @@ pub fn set(args: &[String]) -> Result<(), CliError> {
     })?;
     let addr = CellAddr::parse(addr_s)?;
 
-    let d = open_doc(&file)?;
+    let mut d = open_doc(&file)?;
     if addr.row >= d.row_count() {
         return Err(CliError::Validation(format!(
             "单元格地址越界：{} 的行号 {} 超出范围（文件共 {} 行）",
@@ -384,18 +386,44 @@ pub fn set(args: &[String]) -> Result<(), CliError> {
         return Ok(());
     }
 
-    if d.read_only() {
-        return Err(CliError::Write(format!(
-            "文件以只读方式打开（超过 20 万行或 50 MB），不能修改：{}",
-            d.path().display()
-        )));
+    println!("修改: {} = {value:?}（原值 {old:?}）", addr.display());
+    let mut session = EditSession::new(&d);
+    session.set_cell(addr.row, addr.col, value.to_string())?;
+    commit_save(&mut d, &mut session)?;
+
+    // 契约 1.1：remap 后必须真的读到新文件。CSV 可在同一进程回读验证；
+    // xlsx 的 remap 不重新解析（core 契约），由重新打开的进程确认。
+    if !d.is_workbook() {
+        let now = d.cell_raw(addr.row, addr.col).unwrap_or_default();
+        println!("回读校验: {} = {now:?}", addr.display());
+        if now != value {
+            return Err(CliError::Internal(format!(
+                "写回后回读不一致：{} 期望 {value:?}，实际 {now:?}",
+                addr.display()
+            )));
+        }
     }
-    // TODO(接线 4): 接 write::EditSession 落盘；写失败映射 WriteError → 5，
-    // 并删除下面的 6 兜底（AC-59a 要求写盘失败返回 5）。
-    Err(CliError::Internal(
-        "写回能力尚未由 core 提供（F5/F6），本次未修改文件。可加 --dry-run 查看将要修改的内容。"
-            .to_string(),
-    ))
+    Ok(())
+}
+
+/// 落盘公共路径：`unmap`（Windows 上 rename 不能覆盖仍被映射的文件）→
+/// `save(None)` → `remap`。`SaveReport.warnings` 必须打到 stderr——那是
+/// 「日期没法识别、已按文本保存」这类静默降级的唯一出口。
+fn commit_save(d: &mut Doc, session: &mut EditSession) -> Result<SaveReport, CliError> {
+    d.unmap();
+    let result = session.save(None);
+    d.remap();
+    let report = result?;
+
+    println!("已保存: {}", report.target.display());
+    if let Some(backup) = &report.backup {
+        println!("备份: {}", backup.display());
+    }
+    println!("写入后总行数: {}", report.rows_written);
+    for warning in &report.warnings {
+        eprintln!("警告：{warning}");
+    }
+    Ok(report)
 }
 
 pub fn append(args: &[String]) -> Result<(), CliError> {
@@ -427,10 +455,10 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
     let row_text = row
         .ok_or_else(|| usage_error(format!("缺少 --row，例如 \"a,b,c\"\n用法：{APPEND_USAGE}")))?;
 
-    let d = open_doc(&file)?;
-    let delim = d
-        .delimiter()
-        .ok_or_else(|| CliError::Internal("无法确定当前分隔符，无法解析 --row".to_string()))?;
+    let mut d = open_doc(&file)?;
+    // xlsx 没有分隔符概念，追加行按逗号解析；xls/ods 会在 append_row 里
+    // 以 NotSupported 拒绝（exit 3），不会走到落盘。
+    let delim = d.delimiter().unwrap_or(',');
     let fields = split_row(&row_text, delim);
 
     println!("文件: {}", d.path().display());
@@ -448,17 +476,18 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
         println!("  {:>2} | {f:?}", i + 1);
     }
 
-    if d.read_only() {
-        return Err(CliError::Write(format!(
-            "文件以只读方式打开（超过 20 万行或 50 MB），不能追加：{}",
-            d.path().display()
-        )));
+    let mut session = EditSession::new(&d);
+    session.append_row(fields)?;
+    commit_save(&mut d, &mut session)?;
+
+    if !d.is_workbook() {
+        let total = d.row_count();
+        println!(
+            "回读校验: 末行 {:?}",
+            d.page(total.saturating_sub(1), 1).first()
+        );
     }
-    // TODO(接线 4): 接 write::EditSession 落盘；写失败映射 WriteError → 5，
-    // 并删除下面的 6 兜底（AC-59a 要求写盘失败返回 5）。
-    Err(CliError::Internal(
-        "写回能力尚未由 core 提供（F5/F6），本次未修改文件。".to_string(),
-    ))
+    Ok(())
 }
 
 struct SelftestItem {
@@ -602,6 +631,172 @@ fn check_parse(dir: &Path) -> SelftestItem {
     pass(name, "引号内逗号、\"\" 转义、分号分隔识别均正确")
 }
 
+fn check_backup(dir: &Path) -> SelftestItem {
+    let name = "备份";
+    let path = dir.join("backup.csv");
+    let original: &[u8] = b"a,b\n1,2\n";
+    if let Err(e) = fs::write(&path, original) {
+        return fail(name, format!("写临时文件失败：{e}"));
+    }
+    let mut d = match Doc::open(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(name, format!("打开临时文件失败：{e}")),
+    };
+    if let Err(e) = d.wait_ready() {
+        return fail(name, format!("等待就绪失败：{e}"));
+    }
+    let mut session = EditSession::new(&d);
+    if let Err(e) = session.set_cell(0, 0, "9".to_string()) {
+        return fail(name, format!("改单元格失败：{e}"));
+    }
+    d.unmap();
+    let result = session.save(None);
+    d.remap();
+    let report = match result {
+        Ok(r) => r,
+        Err(e) => return fail(name, format!("保存失败：{e}")),
+    };
+    let Some(backup) = report.backup else {
+        return fail(name, "保存后没有生成 .bak 备份");
+    };
+    let file_name = backup
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !file_name.starts_with("backup.csv.bak-") {
+        return fail(name, format!("备份文件名不合规：{file_name}"));
+    }
+    let backup_bytes = match fs::read(&backup) {
+        Ok(b) => b,
+        Err(e) => return fail(name, format!("读取备份失败：{e}")),
+    };
+    if backup_bytes != original {
+        return fail(name, "备份内容与保存前原文件不一致");
+    }
+    let after = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return fail(name, format!("读取原文件失败：{e}")),
+    };
+    if after == original {
+        return fail(name, "保存后原文件内容未变化");
+    }
+    pass(name, "保存前生成 .bak-时间戳，内容与保存前原文件逐字节一致")
+}
+
+fn check_writeback(dir: &Path) -> SelftestItem {
+    let name = "写回往返";
+
+    // 1) UTF-8：改一格 + 末尾追加一行，重新打开回读。
+    let path = dir.join("rw.csv");
+    if let Err(e) = fs::write(&path, "a,b\n1,2\n") {
+        return fail(name, format!("写临时文件失败：{e}"));
+    }
+    let mut d = match Doc::open(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(name, format!("打开临时文件失败：{e}")),
+    };
+    if let Err(e) = d.wait_ready() {
+        return fail(name, format!("等待就绪失败：{e}"));
+    }
+    let mut session = EditSession::new(&d);
+    if let Err(e) = session.set_cell(0, 0, "9".to_string()) {
+        return fail(name, format!("改单元格失败：{e}"));
+    }
+    if let Err(e) = session.append_row(vec!["3".to_string(), "4".to_string()]) {
+        return fail(name, format!("追加行失败：{e}"));
+    }
+    d.unmap();
+    let result = session.save(None);
+    d.remap();
+    if let Err(e) = result {
+        return fail(name, format!("保存失败：{e}"));
+    }
+    drop(d);
+
+    let reopened = match Doc::open(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(name, format!("重新打开失败：{e}")),
+    };
+    if let Err(e) = reopened.wait_ready() {
+        return fail(name, format!("重新等待就绪失败：{e}"));
+    }
+    if reopened.cell_raw(0, 0).as_deref() != Some("9") {
+        return fail(
+            name,
+            format!("改单元格回读不对：{:?}", reopened.cell_raw(0, 0)),
+        );
+    }
+    if reopened.row_count() != 3 {
+        return fail(
+            name,
+            format!("追加后行数为 {}，应为 3", reopened.row_count()),
+        );
+    }
+    let last = reopened.page(2, 1);
+    if last.first().map(Vec::as_slice) != Some(["3".to_string(), "4".to_string()].as_slice()) {
+        return fail(name, format!("追加行回读不对：{last:?}"));
+    }
+    drop(reopened);
+
+    // 2) GBK：新值必须含中文，验证写回没有被统一转成 UTF-8（REQ-034）。
+    let gbk = dir.join("gbk.csv");
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode("编号,城市\n1,北京\n");
+    if let Err(e) = fs::write(&gbk, &gbk_bytes) {
+        return fail(name, format!("写 GBK 临时文件失败：{e}"));
+    }
+    let mut d = match Doc::open(&gbk) {
+        Ok(d) => d,
+        Err(e) => return fail(name, format!("打开 GBK 临时文件失败：{e}")),
+    };
+    if let Err(e) = d.wait_ready() {
+        return fail(name, format!("等待 GBK 就绪失败：{e}"));
+    }
+    let mut session = EditSession::new(&d);
+    if let Err(e) = session.set_cell(1, 1, "测试".to_string()) {
+        return fail(name, format!("改 GBK 单元格失败：{e}"));
+    }
+    d.unmap();
+    let result = session.save(None);
+    d.remap();
+    if let Err(e) = result {
+        return fail(name, format!("保存 GBK 文件失败：{e}"));
+    }
+    drop(d);
+
+    let raw = match fs::read(&gbk) {
+        Ok(b) => b,
+        Err(e) => return fail(name, format!("读取 GBK 写回结果失败：{e}")),
+    };
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return fail(name, "GBK 文件写回后出现 UTF-8 BOM");
+    }
+    if std::str::from_utf8(&raw).is_ok() {
+        return fail(name, "GBK 文件写回后变成了合法 UTF-8");
+    }
+    let (text, _, _) = encoding_rs::GBK.decode(&raw);
+    if !text.contains("测试") {
+        return fail(name, "GBK 写回后找不到新写入的中文「测试」");
+    }
+    let reopened = match Doc::open(&gbk) {
+        Ok(d) => d,
+        Err(e) => return fail(name, format!("重新打开 GBK 文件失败：{e}")),
+    };
+    if let Err(e) = reopened.wait_ready() {
+        return fail(name, format!("重新等待 GBK 就绪失败：{e}"));
+    }
+    if reopened.cell_raw(1, 1).as_deref() != Some("测试") {
+        return fail(
+            name,
+            format!("GBK 单元格回读不对：{:?}", reopened.cell_raw(1, 1)),
+        );
+    }
+
+    pass(
+        name,
+        "改一格 + 追加行落盘可回读；GBK 中文写回无 BOM、非 UTF-8、回读一致",
+    )
+}
+
 pub fn selftest(args: &[String]) -> Result<(), CliError> {
     if !args.is_empty() {
         return Err(usage_error(
@@ -623,10 +818,8 @@ pub fn selftest(args: &[String]) -> Result<(), CliError> {
     let items = vec![
         check_encoding(&dir),
         check_parse(&dir),
-        // TODO(接线 5): core/write 就绪后，备份与写回往返改为真跑
-        // （临时文件→写回→回读校验），删掉下面这两个硬编码 fail。
-        fail("备份", "core 尚未提供备份能力（等待 F5/F6）"),
-        fail("写回往返", "core 尚未提供写回能力（等待 F5/F6）"),
+        check_backup(&dir),
+        check_writeback(&dir),
     ];
     let _ = fs::remove_dir_all(&dir);
 

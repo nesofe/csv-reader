@@ -6,9 +6,12 @@
 //!
 //! ## 接线清单（等 core F1/F2、write F5/F6 合进 main 后逐项做，做完删掉对应项）
 //!
-//! 1. xlsx/xls/ods 就绪：`info` / `sheets` / `inspect` 在 `Doc::open` 后必须先
-//!    `doc.wait_ready()`。就绪前 `row_count()` 是 0、`sheets()` 只是「文件名」
-//!    占位；真实 sheet 名要从 `doc.sheet_names()` 取。
+//! 1. xlsx/xls/ods 就绪（CONTRACT-CHANGE 4559ea7）：`info` / `sheets` / `inspect`
+//!    在 `Doc::open` 后必须先 `doc.wait_ready()?`（已改为 `Result<(), OpenError>`），
+//!    失败要原样往上抛，由 `CliError::Open` 映射退出码（损坏 xlsx → 3），
+//!    绝不打印「0 行」的假成功。`ScanState` 新增 `Failed(OpenError)`，轮询
+//!    `scan()` 的代码要处理该分支。就绪前 `row_count()` 是 0、`sheets()` 只是
+//!    「文件名」占位；真实 sheet 名要从 `doc.sheet_names()` 取。
 //! 2. sheet 切换：`inspect --sheet 名称` 定位下标后调 `doc.select_sheet(i)`，
 //!    然后删掉 `ensure_sheet()` 里「尚未由 core 提供」的 6 兜底。
 //! 3. 编码切换：`inspect --encoding 名称` 调 `doc.set_encoding_name(名称)`，

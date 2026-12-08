@@ -41,7 +41,8 @@ fn parse_file_opt_json(args: &[String], usage: &str) -> Result<(String, bool), C
 pub fn info(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, INFO_USAGE)?;
     let d = open_doc(&path)?;
-    // TODO(接线 1): xlsx/xls/ods 打开后先 doc.wait_ready()；就绪前 row_count()/sheet 数无效。
+    // TODO(接线 1): xlsx/xls/ods 打开后先 doc.wait_ready()?（失败原样上抛 → exit 3，
+    // 坏 xlsx 不许打印「0 行」的假成功）；就绪前 row_count()/sheet 数无效。
     let size = fs::metadata(d.path())
         .map(|m| m.len())
         .map_err(|e| CliError::Internal(format!("读取文件大小时失败：{e}")))?;
@@ -74,7 +75,8 @@ pub fn info(args: &[String]) -> Result<(), CliError> {
 pub fn sheets(args: &[String]) -> Result<(), CliError> {
     let (path, json) = parse_file_opt_json(args, SHEETS_USAGE)?;
     let d = open_doc(&path)?;
-    // TODO(接线 1): xlsx/xls/ods 先 doc.wait_ready()；真实 sheet 名用 doc.sheet_names()。
+    // TODO(接线 1): xlsx/xls/ods 先 doc.wait_ready()?（失败 exit 3）；真实 sheet 名用
+    // doc.sheet_names()，就绪前 sheets() 是文件名占位。
     let list = d.sheets();
 
     if json {
@@ -249,8 +251,9 @@ fn ensure_sheet(d: &Doc, requested: &str) -> Result<(), CliError> {
 pub fn inspect(args: &[String]) -> Result<(), CliError> {
     let (path, o) = parse_inspect(args)?;
     let d = open_doc(&path)?;
-    // TODO(接线 1/2/3): xlsx/xls/ods 先 doc.wait_ready()；--sheet 调 select_sheet(i)，
-    // --encoding 调 set_encoding_name()，接好后删掉 ensure_sheet/ensure_encoding 的 6 兜底。
+    // TODO(接线 1/2/3): xlsx/xls/ods 先 doc.wait_ready()?（失败原样上抛 → exit 3，
+    // 不许打印 0 行）；--sheet 调 select_sheet(i)，--encoding 调 set_encoding_name()，
+    // 接好后删掉 ensure_sheet/ensure_encoding 的 6 兜底。
     ensure_encoding(&d, o.encoding.as_deref().unwrap_or("auto"))?;
     if let Some(name) = &o.sheet {
         ensure_sheet(&d, name)?;

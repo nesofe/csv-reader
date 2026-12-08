@@ -750,7 +750,7 @@ impl App {
                 }
                 // 撤销追加行后行数会变；内容也变了，搜索必须重扫
                 self.search.invalidate();
-                self.rebuild_view();
+                self.rebuild_appended_view();
                 self.refresh_edit_dimensions();
             }
             Action::RequestSave => self.save_now(),
@@ -791,7 +791,7 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.rebuild_view();
+                self.rebuild_appended_view();
                 // 新追加的行可能不满足当前筛选：清掉筛选，别让用户「加了却看不见」
                 let appended_index = self
                     .session
@@ -884,6 +884,28 @@ impl App {
             rows: doc.row_count(),
             cols: doc.col_count(),
         });
+    }
+
+    /// 只重算「追加行是否通过筛选」，复用已算好的 Doc 行序列。
+    ///
+    /// 追加/撤销追加时 Doc 没变，不该为一行追加把百万行再过滤一遍。
+    fn rebuild_appended_view(&mut self) {
+        let Some(mut view) = self.view.take() else {
+            self.rebuild_view();
+            return;
+        };
+        let appended = match self.session.as_ref() {
+            Some(session) => session
+                .appended_rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, fields)| self.filters.row_matches(fields))
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        view.appended = appended;
+        self.view = Some(view);
     }
 
     /// 视图里显示的 Doc 数据行数（不含追加行）。
@@ -1019,6 +1041,12 @@ impl App {
     fn handle_table_clicks(&mut self) {
         if let Some(col) = self.table.take_filter_click() {
             self.open_filter(col);
+            return;
+        }
+        if let Some(col) = self.table.take_header_click() {
+            self.sort = view::toggle_sort(self.sort, col);
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
             return;
         }
         if let Some((row, col)) = self.table.take_double_click() {
@@ -1488,6 +1516,7 @@ impl App {
         let mut changed = false;
         let mut append_clicked = false;
         let mut clear_filters = false;
+        let mut clear_sort = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
@@ -1558,6 +1587,22 @@ impl App {
                     if ui.button("清除筛选").clicked() {
                         clear_filters = true;
                     }
+                }
+                if let Some(sort) = self.sort {
+                    let name = self
+                        .column_titles()
+                        .get(sort.col)
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.label(format!(
+                        "排序：{name} {}",
+                        if sort.desc { "降序" } else { "升序" }
+                    ));
+                    if ui.button("清除排序").clicked() {
+                        clear_sort = true;
+                    }
+                }
+                if self.filters.is_active() || self.sort.is_some() {
                     ui.label(format!(
                         "视图 {} / 共 {} 行",
                         self.display_row_count(),
@@ -1578,6 +1623,11 @@ impl App {
         }
         if clear_filters {
             self.filters.clear_all();
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
+        }
+        if clear_sort {
+            self.sort = None;
             self.rebuild_view();
             self.refresh_edit_dimensions();
         }
@@ -1704,6 +1754,7 @@ impl App {
         let filter_active: Vec<bool> = (0..ncols)
             .map(|col| self.filters.is_active_for(col))
             .collect();
+        let sort_indicator = self.sort.map(|sort| (sort.col, sort.desc));
         let hits: &[(usize, usize)] = if self.search_open {
             self.search.hits()
         } else {
@@ -1724,6 +1775,7 @@ impl App {
             doc_view,
             appended_indices,
             &filter_active,
+            sort_indicator,
             hits,
             current_hit,
         );
@@ -1743,11 +1795,7 @@ impl App {
     }
 
     fn goto_window(&mut self, ui: &mut egui::Ui) {
-        let total_rows = self
-            .doc
-            .as_ref()
-            .map(|d| table::display_rows(d.row_count(), self.header_row))
-            .unwrap_or(0);
+        let total_rows = self.display_row_count();
         let titles = self.column_titles();
 
         let mut open = self.goto.visible;
@@ -2886,6 +2934,91 @@ mod tests {
             build_filter(&d).unwrap(),
             Filter::Compare(Cmp::Eq, "9".to_string())
         );
+    }
+
+    #[test]
+    fn 点击表头三态排序() {
+        let path = temp_csv("sort-cycle", "v\nbanana\napple\ncherry\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(app.sort, Some(Sort::new(0)), "第一次点击升序");
+        assert_eq!(app.cell_display_value(0, 0), "apple");
+        assert_eq!(app.cell_display_value(1, 0), "banana");
+        assert_eq!(app.cell_display_value(2, 0), "cherry");
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(
+            app.sort,
+            Some(Sort { col: 0, desc: true }),
+            "第二次点击降序"
+        );
+        assert_eq!(app.cell_display_value(0, 0), "cherry");
+        assert_eq!(app.cell_display_value(2, 0), "apple");
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(app.sort, None, "第三次点击取消排序");
+        assert_eq!(app.cell_display_value(0, 0), "banana", "恢复原始行序");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 排序后编辑落到正确的文档行() {
+        let path = temp_csv("sort-edit", "v\nbanana\napple\ncherry\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+
+        // 升序后显示行 0 = 文档行 2（apple）
+        assert_eq!(app.doc_row_at_view(0), Some(2));
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('X'));
+        app.feed_key(edit::Key::Enter);
+        let session = app.session.as_ref().unwrap();
+        assert_eq!(session.edited_cell(2, 0), Some("X"));
+        assert_eq!(session.edited_cell(1, 0), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选与排序叠加且在界面按顺序渲染() {
+        let path = temp_csv("filter-sort", "v\nbanana\napple\ncherry\ndate\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        // 只保留含 'a' 的值（banana/apple/date），再按降序
+        app.filters.set(0, Filter::Contains("a".to_string()));
+        app.rebuild_view();
+        app.sort = Some(Sort { col: 0, desc: true });
+        app.rebuild_view();
+        app.refresh_edit_dimensions();
+
+        assert_eq!(app.display_row_count(), 3);
+        assert_eq!(app.cell_display_value(0, 0), "date");
+        assert_eq!(app.cell_display_value(1, 0), "banana");
+        assert_eq!(app.cell_display_value(2, 0), "apple");
+
+        let (_, texts) = frame(&mut app, egui::vec2(1200.0, 720.0));
+        let order: Vec<&str> = texts
+            .iter()
+            .map(String::as_str)
+            .filter(|t| ["date", "banana", "apple"].contains(t))
+            .collect();
+        assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -65,6 +65,8 @@ pub struct TableView {
     double_click: Option<(usize, usize)>,
     /// 本帧点了哪一列表头的筛选图标
     filter_click: Option<usize>,
+    /// 本帧点了哪一列表头标题（排序）
+    header_click: Option<usize>,
 }
 
 impl Default for TableView {
@@ -85,6 +87,7 @@ impl Default for TableView {
             click: None,
             double_click: None,
             filter_click: None,
+            header_click: None,
         }
     }
 }
@@ -106,6 +109,7 @@ impl TableView {
         self.click = None;
         self.double_click = None;
         self.filter_click = None;
+        self.header_click = None;
     }
 
     /// 同步选中格与编辑缓冲（App 每帧调用）。
@@ -135,6 +139,16 @@ impl TableView {
     /// 本帧点了哪一列的筛选图标（取走即清空）。
     pub fn take_filter_click(&mut self) -> Option<usize> {
         self.filter_click.take()
+    }
+
+    /// 本帧点了哪一列表头标题（排序，取走即清空）。
+    pub fn take_header_click(&mut self) -> Option<usize> {
+        self.header_click.take()
+    }
+
+    #[cfg(test)]
+    pub fn push_header_click(&mut self, col: usize) {
+        self.header_click = Some(col);
     }
 
     /// 键盘移动选中格后，若目标不在可视区就把表滚过去。
@@ -191,12 +205,14 @@ impl TableView {
         doc_view: Option<&[usize]>,
         appended_indices: &[usize],
         filter_active: &[bool],
+        sort: Option<(usize, bool)>,
         hits: &[(usize, usize)],
         current_hit: Option<(usize, usize)>,
     ) {
         self.click = None;
         self.double_click = None;
         self.filter_click = None;
+        self.header_click = None;
         let ncols = doc.col_count().max(titles.len());
         self.ensure_cols(ncols);
         if ncols == 0 {
@@ -501,6 +517,7 @@ impl TableView {
             line,
             accent,
             filter_active,
+            sort,
             &head_font,
         );
         self.handle_header_clicks(ui, header_rect, &widths, ncols, h_used, frozen_w);
@@ -555,6 +572,26 @@ impl TableView {
             {
                 self.filter_click = Some(c);
             }
+            // 标题区（图标左边）点击 = 排序
+            let screen_left = if frozen && c == 0 {
+                header_rect.left() + ROW_NUM_W
+            } else {
+                header_rect.left() + col_x(widths, c) - h
+            };
+            let title_left = screen_left.max(frozen_right);
+            let title_right = (screen_right - 24.0).min(header_rect.right());
+            if title_right > title_left + 8.0 {
+                let title = Rect::from_min_max(
+                    pos2(title_left, header_rect.top()),
+                    pos2(title_right, header_rect.bottom()),
+                );
+                if ui
+                    .interact(title, ui.scope_id().with(("col_sort", c)), Sense::click())
+                    .clicked()
+                {
+                    self.header_click = Some(c);
+                }
+            }
         }
     }
 
@@ -573,6 +610,7 @@ impl TableView {
         line: Color32,
         accent: Color32,
         filter_active: &[bool],
+        sort: Option<(usize, bool)>,
         font: &FontId,
     ) {
         let painter = ui.painter();
@@ -593,6 +631,14 @@ impl TableView {
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
             let active = filter_active.get(c).copied().unwrap_or(false);
             paint_filter_icon(painter, cell, active, accent, text_color);
+            if sort.map(|(col, _)| col) == Some(c) {
+                paint_sort_icon(
+                    painter,
+                    cell,
+                    sort.map(|(_, desc)| desc).unwrap_or(false),
+                    accent,
+                );
+            }
         }
 
         // 冻结区：行号列表头（#）+ 冻结首列
@@ -612,6 +658,14 @@ impl TableView {
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
             let active = filter_active.first().copied().unwrap_or(false);
             paint_filter_icon(painter, cell, active, accent, text_color);
+            if sort.map(|(col, _)| col) == Some(0) {
+                paint_sort_icon(
+                    painter,
+                    cell,
+                    sort.map(|(_, desc)| desc).unwrap_or(false),
+                    accent,
+                );
+            }
         }
         painter.vline(
             rect.left() + ROW_NUM_W + frozen_w - 0.5,
@@ -1039,6 +1093,17 @@ fn paint_filter_icon(
         "▼",
         FontId::proportional(9.0),
         if active { accent } else { text_color },
+    );
+}
+
+/// 表头排序箭头（在筛选图标左边）。
+fn paint_sort_icon(painter: &Painter, cell: Rect, desc: bool, accent: Color32) {
+    painter.text(
+        pos2(cell.right() - 28.0, cell.center().y),
+        egui::Align2::CENTER_CENTER,
+        if desc { "▼" } else { "▲" },
+        FontId::proportional(9.0),
+        accent,
     );
 }
 

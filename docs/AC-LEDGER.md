@@ -2,6 +2,9 @@
 
 > 66 条验收（REQ.md §14）的状态账。**发布前必须全部为「通过」，「未验」清零。**
 > 与 REQ.md 的区别：REQ.md 写**要求**，这里写**当前实测状态**。
+>
+> **`契约已改` ≠ `已修`。** 契约只规定应该怎样；只有代码落地并通过实测，才能从「未验」转「通过」。
+> 本条曾被 lead 写错一次，被 `dev-view` 核对代码时发现并纠正。
 
 ## 两道门槛，不要混
 
@@ -32,7 +35,7 @@
 
 | AC | 说明 | 卡在谁 | 备注 |
 | --- | --- | --- | --- |
-| AC-52 | xlsx `sheets` 列出 2 个 sheet | core 的 xlsx 解析 | `dev-read` 已交 `feat/f1f2-read`，待 `review-core` 通过后合并 |
+| AC-52 | xlsx `sheets` 列出 2 个 sheet | CLI 接线 | core 的 xlsx 解析已就绪（review 实测通过），`dev-cli` 调 `wait_ready()?` + `sheet_names()` 即可 |
 | AC-53 | xlsx `inspect` 内容正确 | 同上 | 同上 |
 | AC-55 | `set` 真实写盘并读回新值 | F5/F6 写回 | `dev-write` 进行中 |
 | AC-56 | `append` 后 `info` 行数 +1 | 同上 | 同上 |
@@ -46,6 +49,10 @@
 | 1 | `inspect --sheet 不存在` 返回 4，按 REQ-091 参数类应为 1 | `dev-cli` | 待修 |
 | 2 | 「未实现」被映射为退出码 6，语义应随 F5/F6 落地移除 | `dev-cli` | 写回落地后必须删 |
 | 3 | 无 BOM 的 UTF-16 纯中文可能被判成 GBK | `dev-read` | 已声明限制；用真实样本评估影响面 |
-| 4 | 无真实 `.xls` 样本，xls 未运行验证 | `qa` | 需要一份真实 xls |
-| 5 | 合并单元格标注未做 | 未分配 | REQ-080 后半，排入 H 组 |
-| 6 | 后台解析失败时 `open()` 返回 Ok，UI 必须查 `scan_error()` | `dev-view` | 已实现 |
+| 5 | 合并单元格标注未做 | 未分配 | REQ-080 后半，暂记未验 |
+| 6 | 后台解析失败时 `open()` 返回 Ok | `dev-read` | **契约已改（4559ea7），实现未落地**：core 仍是 `Idle/Scanning/Cancelled`，`wait_ready` 仍是 void。`dev-read` 改造中 |
+| 7 | 无 BOM 的 UTF-16 纯中文短文件判成 GBK | `dev-read` | **V1 不修**（窄场景 + 手动切换逃生），记于此 |
+| 8 | `cancel_scan()` 在 xlsx open 阶段延迟约 970ms | `dev-read` | **V1 不修**，文档化为「取消会在当前解析阶段结束后生效」 |
+| 9 | xlsx 整表常驻内存：200k 行 ≈ 81 MiB，百万行估 >1GB | `dev-read` | **V1 不做分片**，加一条软警告 |
+| 10 | 无真实 `.xls` 样本 | `qa` | 记「未验」，发布前需一份真实 xls 或明确降级声明 |
+| 11 | 被 Excel 占用时保存（AC-39） | 人类真机 | 仅 Windows 可验，Linux 无法复现文件锁 |

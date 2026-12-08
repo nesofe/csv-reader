@@ -10,13 +10,14 @@
 - **代价**：本机需要 Rust 工具链（已装），生态 API 变动快（egui 0.38 改了 `App::ui` 签名）。
 - **谁定**：lead。
 
-## D2 链接方式：rust-lld + self-contained CRT，不装 mingw
+## D2 链接方式：mingw-w64（**推翻了早期结论**）
 
-- **决策**：`x86_64-pc-windows-gnu` 目标 + Rust 自带自包含 CRT，不使用 mingw-w64 链接器。
-- **理由**：本机无 sudo，`apt install mingw-w64` 不可行；实测 cross build 出的 exe 在真 Windows 上能跑（人工已验）。
-- **代价**：若将来需要链接 C 库，仍需补 mingw。
-- **证据**：5.2 MB GUI exe，`PE32+ (GUI) x86-64, stripped`，人类双击可开、可滚动 10 万行。
-- **谁定**：lead。
+- **早期错误结论**：以为 `rust-lld` + Rust 自带的 self-contained CRT 就够，不需要 mingw。
+- **更正（`pack` 用 strace 查证）**：交叉编译实际是由 `x86_64-w64-mingw32-gcc` 链接的。强制 `RUSTFLAGS="-C linker=rust-lld"` 立刻失败——缺 `msvcrt` / `mingw32` / `kernel32` 等 import lib，Rust 的 self-contained 目录里只有 `crt2.o` 与 `dllcrt2.o`。
+- **真正的原因**：人类按我给的命令执行了 `sudo apt install -y mingw-w64 zip`，编译器恰好在场。我看到 exe 产出就下了结论，**没验证是谁在链接**。
+- **约束**：换机器 / 上 CI 必须先装 mingw-w64，否则构建直接失败。`scripts/build-win.sh` 必须前置检查并给出中文提示。
+- **教训**：能产出正确结果 ≠ 推理正确。事后凑巧成立，不等于因为所以成立。
+- **谁定**：lead（原判断错，`pack` 纠正）。
 
 ## D3 产品边界：阅读器为主，编辑受限
 

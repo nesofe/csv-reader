@@ -326,15 +326,16 @@ impl App {
 
     /// 拦截窗口 ×：有改动就 `CancelClose` + 弹窗，没改动直接放行。
     fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if self.allow_close || self.close_confirm {
+        if self.allow_close {
             return;
         }
         let requested = ctx.input(|input| input.viewport().close_requested());
         if !requested {
             return;
         }
-        if self.is_dirty() {
-            // 取消这次关闭，等用户在弹窗里选；选「保存/不保存」后由 resolve_close 发 Close
+        // 弹窗已经开着时用户再点 ×，仍必须 CancelClose：
+        // 否则 eframe 看到输出里没有 CancelClose 就直接关窗，未保存改动全丢。
+        if self.close_confirm || self.is_dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_confirm = true;
         } else {
@@ -1616,6 +1617,40 @@ mod tests {
         texts.iter().any(|t| t == s)
     }
 
+    /// 跑一帧并注入「窗口 ×」事件，返回完整输出（用来检查 CancelClose 命令）。
+    fn run_close_frame(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                events: vec![egui::ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            viewports,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.ui(ui))
+    }
+
+    fn cancelled_close(output: &egui::FullOutput) -> bool {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| {
+                viewport
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
+            })
+            .unwrap_or(false)
+    }
+
     /// 发一个「窗口 ×」事件跑一帧（测关窗拦截）。
     fn frame_with_close(app: &mut App) {
         let ctx = egui::Context::default();
@@ -2006,6 +2041,39 @@ mod tests {
         assert!(!app.close_confirm);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("9,2"), "关窗保存应落盘：{text:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 关窗弹窗开着时再点叉仍要拦截() {
+        let path = temp_csv("close-twice", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter);
+        assert!(app.is_dirty());
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+
+        let first = run_close_frame(&ctx, &mut app);
+        assert!(cancelled_close(&first), "第一次点 × 必须 CancelClose");
+        first.drop_without_applying_deltas();
+        assert!(app.close_confirm);
+        assert!(!app.allow_close);
+
+        // 弹窗已开，再点一次 ×：仍必须 CancelClose（REJECT 的复现 A）
+        let second = run_close_frame(&ctx, &mut app);
+        assert!(
+            cancelled_close(&second),
+            "弹窗开着时再点 × 仍必须 CancelClose，否则 eframe 直接关窗丢改动"
+        );
+        second.drop_without_applying_deltas();
+        assert!(!app.allow_close);
+        assert!(app.close_confirm, "弹窗应仍然开着");
 
         let _ = std::fs::remove_file(&path);
     }

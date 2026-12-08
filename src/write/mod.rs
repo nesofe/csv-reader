@@ -33,7 +33,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read};
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use crate::core::Doc;
@@ -81,6 +81,8 @@ pub struct SaveReport {
     /// 备份文件路径；首次保存或无备份时为 None
     pub backup: Option<PathBuf>,
     pub rows_written: usize,
+    /// 保存过程中发生的、必须告知用户的降级（例如日期格输入无法识别，已按文本保存）
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,8 @@ pub struct EditSession {
     delim: char,
     crlf: bool,
     read_only: bool,
+    /// core 报了不认识的编码名：此时只允许查看/另存为，拒绝按原编码写回。
+    unsupported_encoding: Option<String>,
     /// 每张 sheet 的基准行数（追加行之前的行数）
     base_rows: Vec<usize>,
     /// 每张 sheet 的列数
@@ -140,9 +144,17 @@ impl EditSession {
     pub fn new(doc: &Doc) -> Self {
         let path = doc.path().to_path_buf();
         let kind = kind_of(&path);
-        let enc = TextEnc::from_name(doc.encoding()).unwrap_or(TextEnc::Utf8);
+        let enc_name = doc.encoding().to_string();
+        let (enc, unsupported_encoding) = match (kind, TextEnc::from_name(&enc_name)) {
+            (Kind::Delimited, None) => {
+                // 不许猜编码：未知编码名写回会静默把 GBK 变成 UTF-8。
+                (TextEnc::Utf8, Some(enc_name))
+            }
+            (_, Some(enc)) => (enc, None),
+            (_, None) => (TextEnc::Utf8, None),
+        };
         let delim = doc.delimiter().unwrap_or(',');
-        let crlf = detect_crlf(&path);
+        let crlf = detect_crlf(&path, enc);
         let read_only = doc.read_only();
         let sheet_count = doc.sheets().len().max(1);
 
@@ -182,7 +194,16 @@ impl EditSession {
         }
 
         Self::assemble(
-            path, kind, enc, delim, crlf, read_only, base_rows, cols, text_rows,
+            path,
+            kind,
+            enc,
+            delim,
+            crlf,
+            read_only,
+            unsupported_encoding,
+            base_rows,
+            cols,
+            text_rows,
         )
     }
 
@@ -194,6 +215,7 @@ impl EditSession {
         delim: char,
         crlf: bool,
         read_only: bool,
+        unsupported_encoding: Option<String>,
         base_rows: Vec<usize>,
         cols: Vec<usize>,
         text_rows: Vec<Vec<String>>,
@@ -206,6 +228,7 @@ impl EditSession {
             delim,
             crlf,
             read_only,
+            unsupported_encoding,
             base_rows,
             cols,
             text_rows,
@@ -389,6 +412,7 @@ impl EditSession {
                     target,
                     backup: None,
                     rows_written,
+                    warnings: Vec::new(),
                 });
             }
             ensure_target_writable(&target)?;
@@ -407,10 +431,17 @@ impl EditSession {
                 target,
                 backup,
                 rows_written,
+                warnings: Vec::new(),
             });
         }
 
         ensure_target_writable(&target)?;
+
+        if let Some(name) = &self.unsupported_encoding {
+            return Err(WriteError::WriteFailed(format!(
+                "当前编码「{name}」暂不支持写回，已取消保存；请切换编码或另存为新文件。原文件未被修改"
+            )));
+        }
 
         // 1) 同目录临时文件，完整写好并 fsync。
         let mut tmp = atomic::TempFile::create_near(&target)?;
@@ -453,6 +484,7 @@ impl EditSession {
         tmp.commit(&target)?;
 
         // 只有保存成功才清空撤销历史 / 改动（REQ-068）。
+        let mut warnings = Vec::new();
         let rows_written = match written {
             Written::Text(rows) => {
                 let len = rows.len();
@@ -467,6 +499,7 @@ impl EditSession {
             Written::Xlsx(build) => {
                 self.base_rows = build.base_rows;
                 self.appended.resize(self.base_rows.len(), Vec::new());
+                warnings = build.warnings;
                 build.rows_written
             }
         };
@@ -482,6 +515,7 @@ impl EditSession {
             target,
             backup,
             rows_written,
+            warnings,
         })
     }
 
@@ -573,6 +607,7 @@ impl EditSession {
                     ',',
                     false,
                     false,
+                    None,
                     base_rows,
                     cols,
                     Vec::new(),
@@ -585,6 +620,7 @@ impl EditSession {
                 ',',
                 false,
                 false,
+                None,
                 vec![0],
                 vec![0],
                 Vec::new(),
@@ -628,17 +664,44 @@ fn kind_of(path: &Path) -> Kind {
     }
 }
 
-/// 读文件头判断换行风格（只用于写回时保持一致，不参与取数）。
-fn detect_crlf(path: &Path) -> bool {
-    if let Ok(mut f) = File::open(path) {
-        let mut buf = [0u8; 8192];
-        if let Ok(n) = f.read(&mut buf) {
-            if let Some(i) = buf[..n].iter().position(|&b| b == b'\n') {
-                return i > 0 && buf[i - 1] == b'\r';
-            }
-        }
+/// 判断换行风格，写回时保持一致（只用于换行符，不参与取数）。
+///
+/// 按**编码**扫描到第一个换行，不限制在前 8KB：首行超长或 UTF-16 的 CRLF
+/// 文件不能被静默改成 LF。
+fn detect_crlf(path: &Path, enc: TextEnc) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => detect_crlf_in(&bytes, enc),
+        Err(_) => cfg!(windows),
     }
-    cfg!(windows)
+}
+
+fn detect_crlf_in(bytes: &[u8], enc: TextEnc) -> bool {
+    match enc {
+        TextEnc::Utf16Le => {
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'\n' && bytes[i + 1] == 0 {
+                    return i >= 2 && bytes[i - 2] == b'\r' && bytes[i - 1] == 0;
+                }
+                i += 2;
+            }
+            cfg!(windows)
+        }
+        TextEnc::Utf16Be => {
+            let mut i = 0;
+            while i + 1 < bytes.len() {
+                if bytes[i] == 0 && bytes[i + 1] == b'\n' {
+                    return i >= 2 && bytes[i - 2] == 0 && bytes[i - 1] == b'\r';
+                }
+                i += 2;
+            }
+            cfg!(windows)
+        }
+        _ => match bytes.iter().position(|&b| b == b'\n') {
+            Some(i) => i > 0 && bytes[i - 1] == b'\r',
+            None => cfg!(windows),
+        },
+    }
 }
 
 /// Excel 风格列名（0 -> A）。
@@ -671,7 +734,7 @@ fn map_io_error(path: &Path, e: std::io::Error) -> WriteError {
             path.display()
         ));
     }
-    if e.kind() == ErrorKind::NotFound {
+    if e.kind() == ErrorKind::NotFound || matches!(code, Some(2) | Some(3)) {
         return WriteError::WriteFailed(format!(
             "找不到目标路径：{}。请确认目录是否仍然存在",
             path.display()
@@ -683,7 +746,14 @@ fn map_io_error(path: &Path, e: std::io::Error) -> WriteError {
             path.display()
         ));
     }
-    WriteError::WriteFailed(format!("无法写入 {}：{e}；原文件未被修改", path.display()))
+    let detail = match code {
+        Some(c) => format!("系统错误码 {c}"),
+        None => "未知系统错误".to_string(),
+    };
+    WriteError::WriteFailed(format!(
+        "无法写入 {}（{detail}）；原文件未被修改",
+        path.display()
+    ))
 }
 
 fn is_read_only(code: Option<i32>) -> bool {

@@ -180,8 +180,19 @@ fn map_rename_error(target: &Path, e: io::Error) -> WriteError {
             target.display()
         ));
     }
+    if e.kind() == ErrorKind::NotFound || matches!(code, Some(2) | Some(3)) {
+        return WriteError::WriteFailed(format!(
+            "找不到目标路径：{}。请确认目录是否仍然存在",
+            target.display()
+        ));
+    }
+    // 兜底不拼 OS 英文原文，保证中文界面（REQ-012）。
+    let detail = match code {
+        Some(c) => format!("系统错误码 {c}"),
+        None => "未知系统错误".to_string(),
+    };
     WriteError::WriteFailed(format!(
-        "无法替换 {}：{e}；原文件未被修改",
+        "无法替换 {}（{detail}）；原文件未被修改",
         target.display()
     ))
 }
@@ -257,4 +268,34 @@ fn occupied_error_codes_are_permission_with_human_message() {
             "错误码 {code} 的文案应是「文件正被占用，请关闭后重试」，实际：{text}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fallback_errors_do_not_leak_english_os_text() {
+    for code in [2i32, 3, 145] {
+        let err = map_rename_error(
+            Path::new("C:/tmp/a.xlsx"),
+            io::Error::from_raw_os_error(code),
+        );
+        let text = err.to_string();
+        assert!(!text.contains("os error"), "错误码 {code} 泄漏英文：{text}");
+        assert!(!text.is_empty());
+    }
+    // 2/3 是"找不到路径"，应给中文提示
+    for code in [2i32, 3] {
+        let text = map_rename_error(
+            Path::new("C:/tmp/a.xlsx"),
+            io::Error::from_raw_os_error(code),
+        )
+        .to_string();
+        assert!(text.contains("找不到目标路径"), "错误码 {code}：{text}");
+    }
+    // 145 走兜底，也应该只有中文 + 错误码
+    let text = map_rename_error(
+        Path::new("C:/tmp/a.xlsx"),
+        io::Error::from_raw_os_error(145),
+    )
+    .to_string();
+    assert!(text.contains("系统错误码 145"), "{text}");
 }

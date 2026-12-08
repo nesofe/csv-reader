@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use calamine::{Data, Reader, Xlsx};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 
-use super::{EditSession, WriteError};
+use super::delimited::TextEnc;
+use super::{detect_crlf_in, map_io_error, EditSession, WriteError};
 use crate::core::Doc;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -219,16 +220,31 @@ fn six_saves_keep_only_five_backups() {
         })
         .collect();
     assert_eq!(backups.len(), 5, "REQ-063：只保留最近 5 个备份");
+    // REQ-063：备份必须能被本程序直接打开（05cb592 起 core 识别 `.bak-*`）。
+    // 旧 core 按扩展名分派会拒绝；probe 一次，能直接打开就强制直接断言，
+    // 不能才退回"复制成 .csv 验内容"，避免在旧 core 上误报。
+    let core_opens_bak = {
+        let probe = tmp.path("probe.csv.bak-20260101-000000");
+        fs::copy(&path, &probe).unwrap();
+        Doc::open(&probe).is_ok()
+    };
+    println!("[info] core 直接识别 .bak-* = {core_opens_bak}");
     for (i, b) in backups.iter().enumerate() {
-        // 备份名按 REQ-063 是 `data.csv.bak-时间戳`，扩展名已不是 .csv；
-        // 内容是否仍可被本程序解析，用临时改回 .csv 的方式验证。
-        let check = tmp.path(&format!("check-{i}.csv"));
-        fs::copy(b, &check).unwrap();
-        assert!(
-            Doc::open(&check).is_ok(),
-            "备份内容应能被本程序正常打开：{}",
-            b.display()
-        );
+        if core_opens_bak {
+            assert!(
+                Doc::open(b).is_ok(),
+                "REQ-063：备份必须能被本程序直接打开：{}",
+                b.display()
+            );
+        } else {
+            let check = tmp.path(&format!("check-{i}.csv"));
+            fs::copy(b, &check).unwrap();
+            assert!(
+                Doc::open(&check).is_ok(),
+                "备份内容应能被本程序正常打开：{}",
+                b.display()
+            );
+        }
     }
 }
 
@@ -398,6 +414,87 @@ fn utf8_bom_is_preserved_and_not_doubled() {
         "BOM 不应写两遍"
     );
     assert_eq!(Doc::open(&path).unwrap().encoding(), "UTF-8 BOM");
+}
+
+#[test]
+fn crlf_survives_save_even_when_first_line_is_long() {
+    let tmp = Tmp::new("crlf");
+    let path = tmp.path("data.csv");
+    let long = "a".repeat(10_000);
+    write(&path, format!("{long}\r\nx,y\r\n").as_bytes());
+
+    let mut s = csv_session(&path);
+    s.set_cell(1, 0, "z".into()).unwrap();
+    s.save(None).unwrap();
+
+    let out = fs::read(&path).unwrap();
+    // 每个 \n 前面都必须是 \r
+    let bare_lf = out
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| **b == b'\n' && (*i == 0 || out[i - 1] != b'\r'))
+        .count();
+    assert_eq!(bare_lf, 0, "CRLF 文件保存后不得出现裸 LF");
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 2);
+}
+
+#[test]
+fn crlf_detection_scans_past_8k_and_understands_utf16() {
+    let mut long_crlf = vec![b'a'; 20_000];
+    long_crlf.extend_from_slice(b"\r\nnext\n");
+    assert!(detect_crlf_in(&long_crlf, TextEnc::Utf8));
+    assert!(!detect_crlf_in(b"a\nb\n", TextEnc::Utf8));
+    assert!(detect_crlf_in(b"a\r\nb\r\n", TextEnc::Utf8));
+
+    let le = |s: &str| {
+        let mut v = vec![0xFF, 0xFE];
+        v.extend(s.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        v
+    };
+    assert!(detect_crlf_in(&le("a\r\nb\n"), TextEnc::Utf16Le));
+    assert!(!detect_crlf_in(&le("a\nb\n"), TextEnc::Utf16Le));
+
+    let be = |s: &str| {
+        let mut v = vec![0xFE, 0xFF];
+        v.extend(s.encode_utf16().flat_map(|u| u.to_be_bytes()));
+        v
+    };
+    assert!(detect_crlf_in(&be("a\r\nb\n"), TextEnc::Utf16Be));
+    assert!(!detect_crlf_in(&be("a\nb\n"), TextEnc::Utf16Be));
+}
+
+#[test]
+fn unknown_encoding_refuses_save_instead_of_guessing() {
+    let tmp = Tmp::new("unknownenc");
+    let path = tmp.path("data.csv");
+    let before = b"a,b\n1,2\n".to_vec();
+    write(&path, &before);
+
+    let mut s = csv_session(&path);
+    s.set_cell(1, 1, "x".into()).unwrap();
+    s.unsupported_encoding = Some("UTF-32LE".into());
+    let err = s.save(None).unwrap_err();
+    assert!(matches!(err, WriteError::WriteFailed(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("UTF-32LE"), "{text}");
+    assert!(text.contains("原文件未被修改"), "{text}");
+    assert_same_bytes(&fs::read(&path).unwrap(), &before, "未知编码不得写盘");
+    assert!(s.dirty(), "失败后改动必须保留");
+}
+
+#[test]
+fn io_error_fallbacks_stay_chinese() {
+    for code in [2i32, 3, 145] {
+        let err = map_io_error(std::path::Path::new("C:/tmp/a.csv"), {
+            std::io::Error::from_raw_os_error(code)
+        });
+        let text = err.to_string();
+        assert!(!text.contains("os error"), "错误码 {code} 泄漏英文：{text}");
+        assert!(
+            text.contains("原文件未被修改") || text.contains("找不到目标路径"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -614,6 +711,77 @@ fn xlsx_roundtrip_keeps_types_dates_sheets_and_007() {
     assert_eq!(
         wb.worksheet_range("第三张").unwrap().get((0, 0)),
         Some(&Data::String("x".into()))
+    );
+}
+
+#[test]
+fn xlsx_editing_date_with_text_keeps_date_type_and_format() {
+    let tmp = Tmp::new("xlsx-date-edit");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let mut s = EditSession::new_for_test(&path).unwrap();
+    s.set_cell(0, 2, "2026-01-09".into()).unwrap();
+    let report = s.save(None).unwrap();
+    assert!(report.warnings.is_empty(), "识别成功的日期不应产生 warning");
+
+    let mut wb = open_xlsx(&path);
+    let range = wb.worksheet_range("数据").unwrap();
+    match range.get((0, 2)) {
+        Some(Data::DateTime(dt)) => assert!(
+            (dt.as_f64() - 46_031.0).abs() < 1e-9,
+            "2026-01-09 的序列号应为 46031，实际 {}",
+            dt.as_f64()
+        ),
+        other => panic!("日期格编辑后应仍是 DateTime，实际 {other:?}"),
+    }
+    let code = wb
+        .worksheet_style("数据")
+        .unwrap()
+        .get((0, 2))
+        .and_then(|s| s.number_format.as_ref())
+        .map(|f| f.format_code.clone())
+        .expect("日期格必须保留 number_format");
+    assert!(
+        code.contains('y') || code.contains('m') || code.contains('d'),
+        "日期 number_format 丢失：{code}"
+    );
+
+    // "不改值直接回车"（显示值原样提交）也必须保持日期类型
+    let mut s = EditSession::new_for_test(&path).unwrap();
+    s.set_cell(0, 2, "2026-01-08".into()).unwrap();
+    s.save(None).unwrap();
+    let mut wb = open_xlsx(&path);
+    assert!(
+        matches!(
+            wb.worksheet_range("数据").unwrap().get((0, 2)),
+            Some(Data::DateTime(_))
+        ),
+        "原样提交日期显示值也必须保持 DateTime"
+    );
+}
+
+#[test]
+fn xlsx_unparseable_date_edit_warns_and_saves_text() {
+    let tmp = Tmp::new("xlsx-date-fallback");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let mut s = EditSession::new_for_test(&path).unwrap();
+    s.set_cell(0, 2, "明天".into()).unwrap();
+    let report = s.save(None).unwrap();
+    assert_eq!(report.warnings.len(), 1, "日期识别失败必须给 warning");
+    assert!(
+        report.warnings[0].contains("C1") && report.warnings[0].contains("日期"),
+        "warning 需要指出位置与原因：{}",
+        report.warnings[0]
+    );
+
+    let mut wb = open_xlsx(&path);
+    assert_eq!(
+        wb.worksheet_range("数据").unwrap().get((0, 2)),
+        Some(&Data::String("明天".into())),
+        "识别失败按文本保存（有 warning，不是静默）"
     );
 }
 

@@ -49,6 +49,8 @@ pub(crate) struct Build {
     /// 保存后每张 sheet 的基准行数（含新追加的行）
     pub base_rows: Vec<usize>,
     pub rows_written: usize,
+    /// 需要告知用户的降级（日期格输入无法识别、按文本保存）
+    pub warnings: Vec<String>,
 }
 
 pub(crate) fn load(path: &Path) -> Result<Vec<SourceSheet>, WriteError> {
@@ -152,6 +154,7 @@ pub(crate) fn build(session: &super::EditSession) -> Result<Build, WriteError> {
     let mut formats: HashMap<String, Format> = HashMap::new();
     let mut base_rows = vec![0usize; sheets.len().max(1)];
     let mut rows_written = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
 
     for (si, sheet) in sheets.iter().enumerate() {
         let appended: &[Vec<String>] = session.appended.get(si).map(Vec::as_slice).unwrap_or(&[]);
@@ -168,7 +171,18 @@ pub(crate) fn build(session: &super::EditSession) -> Result<Build, WriteError> {
         // 原有单元格（含改动）
         for (&(r, c), cell) in &sheet.cells {
             let effective = match session.edits.get(&(si, r as usize, c as usize)) {
-                Some(new_value) => edited_cell(Some(cell), new_value.clone()),
+                Some(new_value) => {
+                    let (effective, date_fallback) = edited_cell(Some(cell), new_value.clone());
+                    if date_fallback {
+                        // 不许静默降级：日期格识别不了就明确告知用户（REQ-067）。
+                        warnings.push(format!(
+                            "{} 原本是日期，输入的「{}」无法识别，已按文本保存",
+                            cell_ref(r, c),
+                            new_value
+                        ));
+                    }
+                    effective
+                }
                 None => cell.clone(),
             };
             write_cell(ws, r, c, &effective, &mut formats)?;
@@ -182,13 +196,8 @@ pub(crate) fn build(session: &super::EditSession) -> Result<Build, WriteError> {
             if sheet.cells.contains_key(&(er as u32, ec as u32)) {
                 continue;
             }
-            write_cell(
-                ws,
-                er as u32,
-                ec as u32,
-                &edited_cell(None, value.clone()),
-                &mut formats,
-            )?;
+            let (effective, _) = edited_cell(None, value.clone());
+            write_cell(ws, er as u32, ec as u32, &effective, &mut formats)?;
         }
 
         // 追加行（字段默认按 Excel 习惯推断类型；前导零 007 保留为文本）
@@ -235,38 +244,152 @@ pub(crate) fn build(session: &super::EditSession) -> Result<Build, WriteError> {
         bytes,
         base_rows,
         rows_written,
+        warnings,
     })
 }
 
-fn edited_cell(original: Option<&Cell>, value: String) -> Cell {
+/// 返回 `(写回的单元格, 是否是日期格无法识别而按文本保存)`。
+fn edited_cell(original: Option<&Cell>, value: String) -> (Cell, bool) {
     if value.is_empty() {
-        return Cell::Blank;
+        return (Cell::Blank, false);
     }
     match original {
-        Some(Cell::Text(_)) | Some(Cell::Error(_)) => Cell::Text(value),
+        Some(Cell::Text(_)) | Some(Cell::Error(_)) => (Cell::Text(value), false),
         Some(Cell::Number { format, .. }) => match parse_number(&value) {
-            Some(n) => Cell::Number {
-                value: n,
-                format: format.clone(),
-            },
-            None => Cell::Text(value),
+            Some(n) => (
+                Cell::Number {
+                    value: n,
+                    format: format.clone(),
+                },
+                false,
+            ),
+            None => (Cell::Text(value), false),
         },
         Some(Cell::Bool(_)) => match parse_bool(&value) {
-            Some(b) => Cell::Bool(b),
-            None => Cell::Text(value),
+            Some(b) => (Cell::Bool(b), false),
+            None => (Cell::Text(value), false),
         },
         Some(Cell::DateTime {
             format, duration, ..
-        }) => match parse_number(&value) {
-            Some(serial) => Cell::DateTime {
-                serial,
-                format: format.clone(),
-                duration: *duration,
-            },
-            None => Cell::Text(value),
-        },
-        Some(Cell::Blank) | None => infer(&value),
+        }) => {
+            // 1) 原格是日期：先按原格式尝试序列号；
+            if let Some(serial) = parse_number(&value) {
+                return (
+                    Cell::DateTime {
+                        serial,
+                        format: format.clone(),
+                        duration: *duration,
+                    },
+                    false,
+                );
+            }
+            // 2) 再解析 "YYYY-MM-DD" / "YYYY/M/D" / "YYYY-MM-DD HH:MM:SS"，
+            //    成功则保留原 number_format（REQ-067）。
+            let parsed = if *duration {
+                parse_duration_text(&value)
+            } else {
+                parse_datetime_text(&value)
+            };
+            match parsed {
+                Some(serial) => (
+                    Cell::DateTime {
+                        serial,
+                        format: format.clone(),
+                        duration: *duration,
+                    },
+                    false,
+                ),
+                // 3) 都不成才退文本，调用方必须把 warning 带回 SaveReport。
+                None => (Cell::Text(value), true),
+            }
+        }
+        Some(Cell::Blank) | None => (infer(&value), false),
     }
+}
+
+fn cell_ref(row: u32, col: u32) -> String {
+    format!("{}{}", col_name(col as usize), row + 1)
+}
+
+/// 解析 UI 编辑框里的日期文本（core 的显示值是 `2026-01-08` /
+/// `2026-01-08 13:45:20`，也接受 `2026/1/8`、`2026.1.8`）。
+fn parse_datetime_text(input: &str) -> Option<f64> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+
+    let mut split = text.splitn(2, [' ', 'T']);
+    let date_part = split.next()?;
+    let time_part = split
+        .next()
+        .map(|s| s.trim().trim_end_matches(['Z', 'z']))
+        .filter(|s| !s.is_empty());
+
+    // 纯时间（`13:45:20`）也按时间写回，保留原格式。
+    if date_part.contains(':') {
+        if time_part.is_some() {
+            return None;
+        }
+        let (h, m, s) = parse_clock(date_part)?;
+        return ExcelDateTime::from_hms(h, m, s)
+            .ok()
+            .map(|dt| dt.to_excel());
+    }
+
+    let parts: Vec<&str> = date_part.split(['-', '/', '.']).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: u16 = parts[0].parse().ok()?;
+    let month: u8 = parts[1].parse().ok()?;
+    let day: u8 = parts[2].parse().ok()?;
+    let mut dt = ExcelDateTime::from_ymd(year, month, day).ok()?;
+    if let Some(tp) = time_part {
+        let (h, m, s) = parse_clock(tp)?;
+        dt = dt.and_hms(h, m, s).ok()?;
+    }
+    Some(dt.to_excel())
+}
+
+/// `HH:MM` / `HH:MM:SS` / `HH:MM:SS.mmm`。
+fn parse_clock(s: &str) -> Option<(u16, u8, f64)> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let hour: u16 = parts[0].parse().ok()?;
+    let min: u8 = parts[1].parse().ok()?;
+    let sec: f64 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0.0
+    };
+    Some((hour, min, sec))
+}
+
+/// 时长格（原格式如 `[h]:mm:ss`）的文本：`H:MM:SS`，小时可以超过 24。
+fn parse_duration_text(input: &str) -> Option<f64> {
+    let text = input.trim();
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(r) => (-1.0, r),
+        None => (1.0, text),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let hour: f64 = parts[0].parse().ok()?;
+    let min: f64 = parts[1].parse().ok()?;
+    let sec: f64 = if parts.len() == 3 {
+        parts[2].parse().ok()?
+    } else {
+        0.0
+    };
+    if !hour.is_finite() || !(0.0..60.0).contains(&min) || !(0.0..60.0).contains(&sec) {
+        return None;
+    }
+    Some(sign * (hour * 3600.0 + min * 60.0 + sec) / 86_400.0)
 }
 
 /// 空单元格 / 追加行里输入的值：像 Excel 一样能认成数字/布尔的就按对应类型，
@@ -423,25 +546,86 @@ mod tests {
             format: None,
         };
         assert!(matches!(
-            edited_cell(Some(&original), "2.5".into()),
+            edited_cell(Some(&original), "2.5".into()).0,
             Cell::Number { .. }
         ));
         assert!(matches!(
-            edited_cell(Some(&original), "abc".into()),
+            edited_cell(Some(&original), "abc".into()).0,
             Cell::Text(_)
         ));
+    }
+
+    #[test]
+    fn date_text_parses_to_serial_and_keeps_format() {
+        let format = Some("yyyy-mm-dd".to_string());
+        let original = Cell::DateTime {
+            serial: 46_030.0,
+            format: format.clone(),
+            duration: false,
+        };
+        for text in ["2026-01-09", "2026/1/9", "2026.1.9"] {
+            let (cell, fallback) = edited_cell(Some(&original), text.into());
+            assert!(!fallback, "{text} 应识别为日期");
+            match cell {
+                Cell::DateTime {
+                    serial,
+                    format: f,
+                    duration,
+                } => {
+                    assert_eq!(serial, 46_031.0, "{text} 的序列号");
+                    assert_eq!(f, format, "number_format 必须保留");
+                    assert!(!duration);
+                }
+                other => panic!("{text} 应解析为 DateTime，实际 {other:?}"),
+            }
+        }
+
+        let (cell, fallback) = edited_cell(Some(&original), "2026-01-09 13:45:20".into());
+        assert!(!fallback);
+        match cell {
+            Cell::DateTime { serial, .. } => {
+                let expected = 46_031.0 + (13.0 * 3600.0 + 45.0 * 60.0 + 20.0) / 86_400.0;
+                assert!((serial - expected).abs() < 1e-9);
+            }
+            other => panic!("日期时间应解析为 DateTime，实际 {other:?}"),
+        }
+
+        // 无法识别：退文本，并标记需要 warning（不许静默降级）
+        let (cell, fallback) = edited_cell(Some(&original), "明天".into());
+        assert!(fallback);
+        assert!(matches!(cell, Cell::Text(s) if s == "明天"));
+    }
+
+    #[test]
+    fn duration_text_parses_hours_over_24() {
+        let original = Cell::DateTime {
+            serial: 1.0,
+            format: Some("[h]:mm:ss".into()),
+            duration: true,
+        };
+        let (cell, fallback) = edited_cell(Some(&original), "26:30:00".into());
+        assert!(!fallback);
+        match cell {
+            Cell::DateTime {
+                serial, duration, ..
+            } => {
+                assert!(duration);
+                assert!((serial - (26.0 * 3600.0 + 30.0 * 60.0) / 86_400.0).abs() < 1e-9);
+            }
+            other => panic!("时长应解析为 DateTime，实际 {other:?}"),
+        }
     }
 
     #[test]
     fn edited_text_keeps_text_type() {
         let original = Cell::Text("007".into());
         assert!(matches!(
-            edited_cell(Some(&original), "008".into()),
+            edited_cell(Some(&original), "008".into()).0,
             Cell::Text(s) if s == "008"
         ));
         // 清空 = 删除该格
         assert!(matches!(
-            edited_cell(Some(&original), String::new()),
+            edited_cell(Some(&original), String::new()).0,
             Cell::Blank
         ));
     }

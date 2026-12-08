@@ -313,8 +313,11 @@ pub fn inspect(args: &[String]) -> Result<(), CliError> {
 ///
 /// TODO(备份目标，后续项)：这里和 `write::kind_of` 都取原始扩展名，而 core 的
 /// `effective_extension` 会去掉 `.bak-时间戳`。因此 `set book.xlsx.bak-…` /
-/// `mini.ods.bak-…` 的写目标语义目前不对（实测 4/5，而非按 xlsx 写或 3）。
-/// 修法：core 公开 `effective_extension`，write 的 `kind_of` 与这里共用。
+/// `mini.ods.bak-…` 的写目标语义目前不对（实测 4/5）。
+/// 修法：core 公开 `effective_extension`，write 的 `kind_of` 与这里共用，
+/// 不再保留第三份扩展名逻辑。验收钉两条：
+/// ① `set book.xlsx.bak-…` 按 xlsx 正常写（xlsx 本可写，优于报 3）；
+/// ② `.bak-*.xlsx/.ods` 至少不得按 Delimited 重写，退出码 3/0 而非 5。
 /// 当前不会毁文件：未知编码 / 只读 guard 会先拒绝；备份仍可正常打开。
 fn ensure_writable_format(d: &Doc) -> Result<(), CliError> {
     let ext = d

@@ -45,6 +45,18 @@ if [[ -n "$(git -C "$TREE" status --porcelain)" ]]; then
   die "worktree 有未提交改动，先提交或清理：$TREE"
 fi
 
+# 上面那条 `git status --porcelain` 看不见 gitignore 掉的文件，但它们会随目录一起删掉。
+# 人类提供的真实样本（.gitignore 的 /samples/real-*、*.private.*）绝不入库，
+# 删掉就真没了，所以这里单独拦一道。target/、dist/ 这类构建产物放行。
+IGNORED_SENSITIVE="$(git -C "$TREE" status --ignored=matching --porcelain 2>/dev/null \
+  | sed -n 's/^!! //p' \
+  | grep -E '(^|/)samples/real-|\.private\.' || true)"
+if [[ -n "$IGNORED_SENSITIVE" ]]; then
+  die "worktree 里有被 gitignore 的真实样本，删除会一起丢掉，拒绝删除：
+$IGNORED_SENSITIVE
+    先把它移出 worktree（或自行备份到别处），再重跑本脚本。"
+fi
+
 MERGED="$(git -C "$MAIN_ROOT" branch --merged main --format='%(refname:short)')"
 grep -qxF "$BRANCH" <<<"$MERGED" \
   || die "分支 $BRANCH 未合并进 main，拒绝删除（先合进 main，或你手动 git branch -D）"

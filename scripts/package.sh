@@ -13,6 +13,17 @@ VER="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 SAMPLE="${SAMPLE_SRC:-$WORKSPACE/csv-reader-spike/data/big-100k.csv}"
 [[ -f "$SAMPLE" ]] || die "样本文件不存在：$SAMPLE（可用 SAMPLE_SRC=/path/to.csv 指定）"
 
+# 真实样本绝不入包。SAMPLE_SRC 可以被指到任何文件，zip 自检只看条目名，
+# 所以在这里按文件名与路径先把 real-* / *.private.* 拦掉。
+SAMPLE_BASE="$(basename "$SAMPLE")"
+case "$SAMPLE_BASE" in
+  real-* | *.private.*) die "拒绝把真实样本打包：$SAMPLE" ;;
+esac
+case "$SAMPLE" in
+  */samples/real-* | */real-*/* | *.private.*) die "拒绝把真实样本打包：$SAMPLE" ;;
+esac
+
+
 info "1/3 构建 dist/csv-reader.exe"
 bash "$REPO_ROOT/scripts/build-win.sh"
 

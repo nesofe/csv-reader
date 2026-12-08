@@ -26,7 +26,10 @@ Windows 单文件绿色 exe：打开 **CSV / TSV / TXT / XLSX / XLS / ODS** → 
 sudo apt install -y mingw-w64 zip
 rustup target add x86_64-pc-windows-gnu
 bash scripts/build-win.sh          # 产出 dist/csv-reader.exe
+bash scripts/package.sh            # 产出 dist/csv-reader-<版本>-win64.zip
 ```
+
+`build-win.sh` 会先检查 mingw-w64 是否存在，缺失时给中文提示并非零退出。
 
 > 注意：仅靠 Rust 自带的 self-contained CRT **不够**——它只有 `crt2.o` / `dllcrt2.o`，
 > 缺少 `msvcrt` / `mingw32` / `kernel32` 等 import lib，必须装 mingw-w64。

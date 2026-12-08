@@ -174,8 +174,12 @@ pub(crate) fn compare_values(a: &str, b: &str) -> Ordering {
 ///
 /// 性能要点（百万行搜索）：
 /// * ASCII 关键字走字节级 `eq_ignore_ascii_case`，**零分配**；
-/// * CJK 等本身无大小写的关键字直接 `contains`，**零分配**；
-/// * 只有含 Unicode 大小写折叠的罕见关键字才做一次 `to_lowercase`。
+/// * CJK 等没有任何大小写变体的关键字直接 `contains`，**零分配**；
+/// * 含非 ASCII 大小写字母（如 `café` / `CAFÉ`）才两边 `to_lowercase` 后比较。
+///
+/// 注意不能用 `needle == needle.to_lowercase()` 判断"无大小写"：`café`
+/// 本身是小写，但它的 `É` 对手写 `CAFÉ` 要能匹配，所以必须检查每个字符
+/// 是否有大小写变体（`é` 的 `to_uppercase()` 是 `É`）。
 pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -184,11 +188,19 @@ pub(crate) fn contains_ci(hay: &str, needle: &str) -> bool {
         hay.as_bytes()
             .windows(needle.len())
             .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-    } else if needle == needle.to_lowercase() {
+    } else if !needle.chars().any(has_case_variants) {
         hay.contains(needle)
     } else {
         hay.to_lowercase().contains(&needle.to_lowercase())
     }
+}
+
+/// 该字符是否有大小写变体；CJK / 数字 / 标点返回 `false`。
+///
+/// 用 iterator 比较而不是 `is_lowercase() || is_uppercase()`：后者漏掉
+/// titlecase（如 `ǅ`）和 `ß`（大写是 `SS`），且不分配。
+fn has_case_variants(c: char) -> bool {
+    !c.to_lowercase().eq(std::iter::once(c)) || !c.to_uppercase().eq(std::iter::once(c))
 }
 
 #[cfg(test)]
@@ -324,6 +336,20 @@ mod tests {
 
     fn numbers_csv(temp: &Temp) -> std::path::PathBuf {
         temp.write_text("numbers.csv", "值\n9\n10\n100\nabc\n")
+    }
+
+    #[test]
+    fn contains_ci_folds_non_ascii_cased_letters() {
+        // review-core 发现的缺陷：café 本身是小写，但仍要能匹配 CAFÉ。
+        assert!(contains_ci("CAFÉ", "café"));
+        assert!(contains_ci("café", "CAFÉ"));
+        assert!(contains_ci("Café au lait", "café"));
+        assert!(!contains_ci("cafe", "café"));
+        // 无大小写变体的快路径不能因此坏掉。
+        assert!(contains_ci("北京欢迎你", "北京"));
+        assert!(contains_ci("ABC北京", "abc北京"));
+        // 标题形字母（titlecase）也算有大小写变体。
+        assert!(contains_ci("Ǆ", "ǅ") || contains_ci("ǆ", "ǅ"));
     }
 
     #[test]

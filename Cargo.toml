@@ -1,0 +1,24 @@
+[package]
+name = "csv-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Windows 单文件绿色 CSV/XLSX 表格阅读器"
+
+[[bin]]
+name = "csv-reader"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11"] }
+egui_extras = "0.38"
+memmap2 = "0.9"
+encoding_rs = "0.8"
+calamine = "0.40"
+rust_xlsxwriter = "0.105"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

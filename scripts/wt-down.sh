@@ -7,6 +7,7 @@
 #   3. 分支必须已合并进 main（git branch --merged main），未合并就拒绝，--force 也不放行；
 #   4. 有未跟踪或被 ignore 的内容就拒绝：git status --porcelain 看不见 ignored 文件，
 #      而真实业务样本（samples/real-*、*.private.*）恰恰是 ignored 的，删了就真没了。
+#      例外只有写死的构建产物目录 target/、dist/：它们会被打出来再删，其余一律拒绝。
 #      确认不要了请显式 --force，脚本会先打印完整清单再删。
 # 删除前打印绝对路径。
 # 用法：bash scripts/wt-down.sh <名字> [--force]
@@ -59,17 +60,48 @@ RECORDED="$(git -C "$MAIN_ROOT" worktree list --porcelain | awk -v t="worktree $
 [[ "$RECORDED" == "refs/heads/$BRANCH" ]] || die "worktree 不在 $BRANCH 分支上（当前：${RECORDED:-detached}），拒绝删除"
 
 # --- 未跟踪 / ignored 内容检查 ---
-# 注意：`git status --porcelain` 默认不列 ignored 文件，必须加 --ignored，
+# `git status --porcelain` 默认不列 ignored 文件，必须加 --ignored，
 # 否则 samples/real-*.csv 这类真实样本会被静默删掉。
+#
+# 构建产物 target/、dist/ 是写死的白名单前缀（不接受参数、环境变量或通配）：
+# 它们每次构建都在，若也拒绝，--force 就会变成肌肉记忆，反而更危险。
+# 但放行不等于悄悄删——删除前必须把路径和文件数打印出来。
 PENDING="$(git -C "$TREE" status --porcelain --ignored)"
-if [[ -n "$PENDING" ]]; then
+BUILD_ARTIFACTS=()
+REFUSED=()
+while IFS= read -r line; do
+  [[ -z "$line" ]] && continue
+  status="${line:0:2}"
+  path="${line:3}"
+  case "$path" in
+    target/ | target/* | dist/ | dist/*)
+      if [[ "$status" == "!!" ]]; then
+        BUILD_ARTIFACTS+=("$path")
+      else
+        REFUSED+=("$line")
+      fi
+      ;;
+    *) REFUSED+=("$line") ;;
+  esac
+done <<<"$PENDING"
+
+if [[ ${#REFUSED[@]} -gt 0 ]]; then
   if [[ "$FORCE" -eq 0 ]]; then
     die "worktree 里有未跟踪或被 ignore 的内容，删除会一起丢掉，拒绝删除：
-$PENDING
+$(printf '%s\n' "${REFUSED[@]}")
     确认都不要了，用 --force 重跑（脚本会先打印同一份清单再删）。"
   fi
   echo "以下内容将随 worktree 一起删除（--force）："
-  printf '%s\n' "$PENDING"
+  printf '%s\n' "${REFUSED[@]}"
+  echo
+fi
+
+if [[ ${#BUILD_ARTIFACTS[@]} -gt 0 ]]; then
+  echo "将删除的构建产物："
+  for path in "${BUILD_ARTIFACTS[@]}"; do
+    count="$(find "$TREE/$path" -type f 2>/dev/null | wc -l)"
+    printf '  %s（%s 个文件）\n' "$path" "$count"
+  done
   echo
 fi
 

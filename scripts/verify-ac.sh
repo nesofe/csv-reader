@@ -157,7 +157,7 @@ check_eq "引号内换行不拆成两行（行数）" "2" \
 "$BIN" info "$TMP/empty.csv" >/dev/null 2>&1
 check_rc "空文件" 3 "$?"
 
-# 12) set 写盘 → 0 且生成 .bak（在临时副本上写，不动样本）
+# 12) set 写盘 → 0、生成 .bak，且回读值正确（在临时副本上写，不动样本）
 cp "$TMP/base.csv" "$TMP/write.csv"
 "$BIN" set "$TMP/write.csv" --cell A2=王五 >/dev/null 2>&1
 rc=$?
@@ -166,16 +166,26 @@ if compgen -G "$TMP/write.csv.bak-*" >/dev/null; then
 else
   bak="未生成"
 fi
-if [[ "$rc" -eq 0 && "$bak" == "已生成" ]]; then
-  pass "set 写盘" "0 且 .bak 已生成"
+# 再用 dry-run 从文件里读回当前值（dry-run 不写盘），确认落盘的确实是新值。
+"$BIN" set "$TMP/write.csv" --cell A2=__probe__ --dry-run >"$TMP/write-probe.out" 2>&1
+back="$(sed -n 's/^  原值: //p' "$TMP/write-probe.out" | head -1 | tr -d '"')"
+if [[ "$rc" -eq 0 && "$bak" == "已生成" && "$back" == "王五" ]]; then
+  pass "set 写盘" "0 且 .bak 已生成（回读 A2=王五）"
 else
-  fail "set 写盘" "0 且 .bak 已生成" "rc=$rc .bak $bak"
+  fail "set 写盘" "0 且 .bak 已生成（回读 A2=王五）" "rc=$rc .bak $bak 回读 A2=${back:-空}"
 fi
 
-# 13) append 写盘 → 0
+# 13) append 写盘 → 0，且行数 +1（base.csv 3 行 → 4 行）
 cp "$TMP/base.csv" "$TMP/append.csv"
 "$BIN" append "$TMP/append.csv" --row "赵六,广州,300" >/dev/null 2>&1
-check_rc "append 写盘" 0 "$?"
+rc=$?
+"$BIN" info "$TMP/append.csv" >"$TMP/append-info.out" 2>&1
+rows_after="$(sed -n 's/^行数: //p' "$TMP/append-info.out" | head -1)"
+if [[ "$rc" -eq 0 && "$rows_after" == "4" ]]; then
+  pass "append 写盘" "0 且行数 3→4"
+else
+  fail "append 写盘" "0 且行数 3→4" "rc=$rc 行数=${rows_after:-空}"
+fi
 
 # 14) selftest → 0
 "$BIN" selftest >/dev/null 2>&1

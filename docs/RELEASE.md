@@ -57,6 +57,18 @@ git worktree remove ../csv-reader-wt/xxx
 
 **分支是工作面，tag 是交付点。** 先删分支再打 tag，等于把锚点扔在岸上再上船。
 
+## 五之二、已知的历史污染（发布前处理）
+
+`dist-preview/` 曾在 `a6366cb` 被误提交（8.1 MB exe + 4.6 MB sample.csv），
+原因是 `.gitignore` 只有锚定根目录的 `/dist/`。当时已 `git rm --cached` 并补 ignore，
+但**该 blob 仍在本地历史里**（`.git` 约 9.3 MB）。
+
+- 该提交**从未推送**（`origin/main` 停在 `7ade79f`，早于污染提交）。
+- 内容不敏感（生成样本 + 交叉编译产物），**不存在数据泄露**，只是仓库体积。
+- 处理方式二选一：
+  1. **（推荐）发布前统一重写历史**：届时 worktree 已按第五节清理，`git filter-repo --path dist-preview --invert-paths` 风险最低；
+  2. 接受 13 MB 历史污染，直接推送。
+
 ## 六、不可跳过的一条
 
 - [ ] 发布后把 `docs/AC-LEDGER.md` 的最终状态归档进 release note

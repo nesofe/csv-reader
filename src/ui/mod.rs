@@ -3,30 +3,11 @@
 //! 本文件负责：工具栏、扫描进度/取消、跳转对话框、偏好持久化。
 //! 表格本身（列宽、冻结、虚拟滚动）在 [`table`]。
 //!
-//! # 阻塞：后台解析失败要走 `ScanState::Failed`（契约 §1.0，4559ea7）
+//! # 后台解析失败（契约 §1.0，4559ea7）
 //!
-//! 截至并入 main `2df5a1f`（2026-12-08），`src/core/mod.rs` 的 `ScanState`
-//! 仍是 `Idle / Scanning / Cancelled`，**没有契约要求的 `Failed(OpenError)`**，
-//! `wait_ready()` 也还是 void。核对方式：merge 后 `grep -rn "Failed(OpenError)" src/`
-//! 为空，且逐一检查全部本地分支都没有该变体；`docs/AC-LEDGER.md` 当时记的
-//! 「已修」是台账错误（lead 已更正）。
-//!
-//! 因此本文件暂时用 `Doc::scan_error()` 显示坏文件的错误：用户可见行为
-//! （中文原因、不画表格）是对的，但**错误通道不合契约**。
-//!
-//! core 落地后按下面改，然后重跑 `cargo build` / `cargo test` /
-//! `cargo build --target x86_64-pc-windows-gnu`：
-//!
-//! 1. `scan()` 匹配 `Failed(e)` → 显示 `e.to_string()`（`OpenError` 的 Display
-//!    已是中文），**不渲染表格**；
-//! 2. 失败状态下禁用所有交互入口：跳转、首行作表头、冻结首列；F4 的编辑入口
-//!    合并进来后（双击 / 打字 / F2 / Ctrl+S / 追加行）也必须在这里禁用——
-//!    坏文件能进编辑态就是在毁文件的路上加了一脚油门；
-//! 3. 删掉 `scan_error()` 旁路；改完 `grep -rn scan_error src/ui/` 只应剩注释
-//!    （core 若把它保留成便捷访问器，`src/core` 里还会命中定义，那是允许的）；
-//! 4. 把坏 xlsx 测试从「显示错误」升级为断言 `matches!(scan(), Failed(_))`
-//!    **且没有表格**（防止「既显示错误又渲染一张空表」）；
-//! 5. 三条验收命令的输出贴回群里。
+//! `scan()` 返回 `ScanState::Failed(e)` 时：显示 `e` 的中文文案（`OpenError` 的
+//! Display），**不渲染表格**，并禁用跳转 / 表头 / 冻结等交互入口。失败必须走
+//! `Failed` 这个状态，不能用 `scan_error()` 旁路。
 
 use std::path::Path;
 use std::time::Instant;
@@ -95,7 +76,7 @@ enum ScanUi {
         total: usize,
     },
     Cancelled,
-    /// 后台解析失败：`open()` 是成功的，只有 `scan_error()` 有原因（REQ-024）。
+    /// 后台解析失败：契约 §1.0 规定错误主路径是 `ScanState::Failed`（REQ-024）。
     Failed {
         path: String,
         error: String,
@@ -174,6 +155,10 @@ impl App {
         )
     }
 
+    fn is_scan_failed(&self) -> bool {
+        matches!(self.doc.as_ref().map(Doc::scan), Some(ScanState::Failed(_)))
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -184,25 +169,32 @@ impl App {
                     Some(d) => {
                         ui.label(d.path().display().to_string());
                         ui.separator();
-                        if let ScanState::Scanning { done, total } = d.scan() {
+                        match d.scan() {
                             // 后台解析期间 row_count() 还没定，不要显示误导性的 0 行
-                            ui.label(format!("解析中 {done} / {total}"));
-                        } else {
-                            let rows = table::display_rows(d.row_count(), self.header_row);
-                            let rows_text = if self.header_row && d.row_count() > 0 {
-                                format!("{rows} 行数据（+1 行表头）")
-                            } else {
-                                format!("{rows} 行")
-                            };
-                            ui.label(format!(
-                                "{} × {} 列 · {} · 打开 {:.0} ms",
-                                rows_text,
-                                d.col_count(),
-                                d.encoding(),
-                                self.open_ms
-                            ));
-                            if d.read_only() {
-                                ui.colored_label(WARN_COLOR, "只读");
+                            ScanState::Scanning { done, total } => {
+                                ui.label(format!("解析中 {done} / {total}"));
+                            }
+                            // 失败时也不显示「0 行」，那是假数据
+                            ScanState::Failed(_) => {
+                                ui.colored_label(ERR_COLOR, "解析失败（原因见下方）");
+                            }
+                            _ => {
+                                let rows = table::display_rows(d.row_count(), self.header_row);
+                                let rows_text = if self.header_row && d.row_count() > 0 {
+                                    format!("{rows} 行数据（+1 行表头）")
+                                } else {
+                                    format!("{rows} 行")
+                                };
+                                ui.label(format!(
+                                    "{} × {} 列 · {} · 打开 {:.0} ms",
+                                    rows_text,
+                                    d.col_count(),
+                                    d.encoding(),
+                                    self.open_ms
+                                ));
+                                if d.read_only() {
+                                    ui.colored_label(WARN_COLOR, "只读");
+                                }
                             }
                         }
                     }
@@ -213,7 +205,7 @@ impl App {
             });
 
             ui.horizontal(|ui| {
-                let enabled = self.doc.is_some() && !self.is_scanning();
+                let enabled = self.doc.is_some() && !self.is_scanning() && !self.is_scan_failed();
                 ui.add_enabled_ui(enabled, |ui| {
                     if ui.checkbox(&mut self.header_row, "首行作表头").changed() {
                         changed = true;
@@ -251,20 +243,18 @@ impl App {
     fn central(&mut self, ui: &mut egui::Ui) {
         let scan = match self.doc.as_ref() {
             None => ScanUi::Blank,
-            Some(d) => match d.scan_error() {
-                Some(error) => ScanUi::Failed {
+            Some(d) => match d.scan() {
+                ScanState::Scanning { done, total } => ScanUi::Scanning {
                     path: d.path().display().to_string(),
-                    error,
+                    done,
+                    total,
                 },
-                None => match d.scan() {
-                    ScanState::Scanning { done, total } => ScanUi::Scanning {
-                        path: d.path().display().to_string(),
-                        done,
-                        total,
-                    },
-                    ScanState::Cancelled => ScanUi::Cancelled,
-                    ScanState::Idle => ScanUi::Ready,
+                ScanState::Cancelled => ScanUi::Cancelled,
+                ScanState::Failed(error) => ScanUi::Failed {
+                    path: d.path().display().to_string(),
+                    error: error.to_string(),
                 },
+                ScanState::Idle => ScanUi::Ready,
             },
         };
 
@@ -531,25 +521,44 @@ mod tests {
     }
 
     #[test]
-    fn 后台解析失败要显示中文错误() {
+    fn 后台解析失败要显示错误且不画表格() {
         let mut path = std::env::temp_dir();
         path.push(format!("csv-reader-f3-bad-{}.xlsx", std::process::id()));
-        // 有 ZIP 外壳但内部 XML 损坏：open() 成功，错误从 scan_error() 出来
+        // 有 ZIP 外壳但内部 XML 损坏：open() 成功，失败从 scan() 的 Failed 状态出来
         std::fs::write(&path, b"PK\x03\x04garbage garbage!!PK\x05\x06").unwrap();
 
         let mut app = App::default();
         app.load(path.to_string_lossy().into_owned());
         assert!(app.doc.is_some(), "open 应该成功返回");
-        app.doc.as_ref().unwrap().wait_ready();
+
+        // 等后台线程结束。UI 不用 wait_ready（那是 CLI 的阻塞接口），
+        // 只轮询 scan()，这里也按 UI 的真实路径来测。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = app.doc.as_ref().unwrap().scan();
+            if !matches!(state, ScanState::Scanning { .. }) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "后台解析超时");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(app.doc.as_ref().unwrap().scan(), ScanState::Failed(_)),
+            "失败必须是 ScanState::Failed，不能退化成空表"
+        );
 
         let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
         assert!(
             texts.iter().any(|t| t.contains("无法解析")),
             "界面应显示解析失败：{texts:?}"
         );
+        // 「没有表格」比「显示错误」更硬：防止既显示错误又渲染一张空表
+        assert!(!has(&texts, "#"), "失败时不应画表头：{texts:?}");
         assert!(
-            app.doc.as_ref().unwrap().scan_error().is_some(),
-            "core 应给出错误原因"
+            !texts
+                .iter()
+                .any(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())),
+            "失败时不应画行号：{texts:?}"
         );
 
         let _ = std::fs::remove_file(&path);

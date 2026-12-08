@@ -23,7 +23,7 @@
 //! | `Home` / `End` | 本行首列 / 末列 | 光标移到缓冲首 / 尾 |
 //! | `Ctrl+Home` / `Ctrl+End` | 首格 / 末格 | 光标移到缓冲首 / 尾 |
 //! | `Ctrl+Z` | `Undo` | 无动作（不打断正在编辑的文本） |
-//! | `Ctrl+S` | `RequestSave` | 无动作（先提交再保存，避免保存半截状态） |
+//! | `Ctrl+S` | `RequestSave` | `CommitThenSave`（无改动则 `RequestSave`） |
 //!
 //! # 已定的行为选择（REQ-061 的边界，行为自定但必须一致）
 //!
@@ -35,7 +35,8 @@
 //!   `Backspace` 语义介于「清空」和「进入编辑」之间，这里不做，避免误删。
 //! - 编辑后提交的值与原值相同（例如 `F2` 后直接 `Enter`）时不产生
 //!   [`Action::Commit`]，只移动；避免无改动却产生未保存标记。
-//! - `select()` 会丢弃正在编辑的缓冲（调用方若想保留，应先提交）。
+//! - 单击另一格 = **点走即提交**（Excel 行为）：[`EditState::select`] 返回
+//!   [`Action::Commit`]（值有变化时），不会静默丢弃输入。
 //!
 //! # 调用约定
 //!
@@ -44,6 +45,8 @@
 //! - 编辑态的普通输入（字符 / 退格 / 移动光标）返回 [`Action::None`]，但状态已改变；
 //!   UI 直接读 `buffer()` / `cursor()` 重绘即可。
 //! - [`Action::Commit`] 的 `row` / `col` 是**提交前**的格，`selection()` 是**提交后**的格。
+//! - [`Action::CommitThenSave`] 必须**先落值、再保存**；不能只保存不落值。
+//! - 鼠标单击统一走 [`EditState::select`]（会返回待提交的改动）；不要直接改坐标。
 
 #![allow(dead_code)]
 
@@ -71,7 +74,7 @@ pub enum Key {
     CtrlHome,
     CtrlEnd,
     CtrlZ,
-    /// `Ctrl+S`，对应 [`Action::RequestSave`]。
+    /// `Ctrl+S`，对应 [`Action::RequestSave`]（编辑态为 [`Action::CommitThenSave`]）。
     CtrlS,
 }
 
@@ -86,6 +89,15 @@ pub enum Action {
     StartEditOverwrite,
     /// 提交一个格子的新值。`row` / `col` 是提交前的选中格。
     Commit {
+        row: usize,
+        col: usize,
+        value: String,
+    },
+    /// 编辑态按 `Ctrl+S`：先提交这个格子的新值，再保存。
+    ///
+    /// 调用方必须**先落值、再保存**。若缓冲与原值相同，则不会产生本动作，
+    /// 而是直接返回 [`Action::RequestSave`]。
+    CommitThenSave {
         row: usize,
         col: usize,
         value: String,
@@ -114,6 +126,8 @@ pub struct EditState {
     col: usize,
     editing: bool,
     buffer: String,
+    /// 进入编辑时的原值，用于判断提交是否有实际改动。
+    base: String,
     /// 光标位置，`buffer` 的字节下标，总落在字符边界上。
     cursor: usize,
 }
@@ -128,6 +142,7 @@ impl EditState {
             col: 0,
             editing: false,
             buffer: String::new(),
+            base: String::new(),
             cursor: 0,
         }
     }
@@ -159,12 +174,33 @@ impl EditState {
 
     /// 鼠标单击选格。坐标越界时夹紧；表为空时固定为 `(0, 0)`。
     ///
-    /// 若正在编辑，调用方应先提交（本方法会丢弃缓冲）。
-    pub fn select(&mut self, row: usize, col: usize) {
-        self.abort_edit();
+    /// 若正在编辑，按 Excel 的「点走即提交」处理：值有变化时返回
+    /// [`Action::Commit`]（`row` / `col` 是**点走前**的格，调用方先落值），
+    /// 值没变化则返回 [`Action::None`]。**不会静默丢弃输入。**
+    pub fn select(&mut self, row: usize, col: usize) -> Action {
+        let action = if self.editing {
+            let old_row = self.row;
+            let old_col = self.col;
+            let value = std::mem::take(&mut self.buffer);
+            let base = std::mem::take(&mut self.base);
+            self.editing = false;
+            self.cursor = 0;
+            if value == base {
+                Action::None
+            } else {
+                Action::Commit {
+                    row: old_row,
+                    col: old_col,
+                    value,
+                }
+            }
+        } else {
+            Action::None
+        };
         self.row = row;
         self.col = col;
         self.clamp_selection();
+        action
     }
 
     /// 表尺寸变化（打开新文件、重新解析等）时同步。
@@ -194,7 +230,7 @@ impl EditState {
     ///
     /// `current_value` 是**当前选中格此刻的值**（显示值即可）。它用于：
     /// - 双击 / `F2` 时填充编辑缓冲；
-    /// - 提交时判断值是否真的变了；
+    /// - 直接打字覆盖时记录原值，供提交时判断值是否真的变了；
     /// - `Delete` 时判断空格子是否需要产生清空动作。
     pub fn on_key(&mut self, key: Key, current_value: &str) -> Action {
         if !self.has_cell() {
@@ -204,7 +240,7 @@ impl EditState {
         self.clamp_selection();
 
         if self.editing {
-            self.on_key_editing(key, current_value)
+            self.on_key_editing(key)
         } else {
             self.on_key_navigation(key, current_value)
         }
@@ -247,6 +283,8 @@ impl EditState {
         self.editing = true;
         self.buffer.clear();
         self.buffer.push_str(current_value);
+        self.base.clear();
+        self.base.push_str(current_value);
         self.cursor = self.buffer.len();
         Action::StartEdit
     }
@@ -254,6 +292,7 @@ impl EditState {
     fn abort_edit(&mut self) {
         self.editing = false;
         self.buffer.clear();
+        self.base.clear();
         self.cursor = 0;
     }
 
@@ -276,6 +315,8 @@ impl EditState {
                 self.editing = true;
                 self.buffer.clear();
                 self.buffer.push(c);
+                self.base.clear();
+                self.base.push_str(current_value);
                 self.cursor = self.buffer.len();
                 Action::StartEditOverwrite
             }
@@ -310,7 +351,7 @@ impl EditState {
 
     // ---- 内部：编辑态 ----
 
-    fn on_key_editing(&mut self, key: Key, current_value: &str) -> Action {
+    fn on_key_editing(&mut self, key: Key) -> Action {
         match key {
             Key::Char(c) => {
                 self.buffer.insert(self.cursor, c);
@@ -341,24 +382,27 @@ impl EditState {
                 self.cursor = self.buffer.len();
                 Action::None
             }
-            Key::Enter | Key::Down => self.finish_edit(current_value, 1, 0),
-            Key::ShiftEnter | Key::Up => self.finish_edit(current_value, -1, 0),
-            Key::Tab => self.finish_edit(current_value, 0, 1),
-            Key::ShiftTab => self.finish_edit(current_value, 0, -1),
+            Key::Enter | Key::Down => self.finish_edit(1, 0),
+            Key::ShiftEnter | Key::Up => self.finish_edit(-1, 0),
+            Key::Tab => self.finish_edit(0, 1),
+            Key::ShiftTab => self.finish_edit(0, -1),
             Key::Esc => {
                 self.abort_edit();
                 Action::Cancel
             }
-            // F2 第二次按下不产生重复行为；编辑中不抢 Ctrl+Z / Ctrl+S。
-            Key::F2 | Key::CtrlZ | Key::CtrlS => Action::None,
+            // Ctrl+S：先提交、再请求保存；值没变时只请求保存。
+            Key::CtrlS => self.finish_edit_and_save(),
+            // F2 第二次按下不产生重复行为；编辑中不抢 Ctrl+Z。
+            Key::F2 | Key::CtrlZ => Action::None,
         }
     }
 
     /// 提交缓冲并移动选中格。值没变化时不产生 `Commit`，只移动。
-    fn finish_edit(&mut self, current_value: &str, drow: isize, dcol: isize) -> Action {
+    fn finish_edit(&mut self, drow: isize, dcol: isize) -> Action {
         let row = self.row;
         let col = self.col;
         let value = std::mem::take(&mut self.buffer);
+        let base = std::mem::take(&mut self.base);
         self.editing = false;
         self.cursor = 0;
 
@@ -367,13 +411,28 @@ impl EditState {
         self.row = next_row;
         self.col = next_col;
 
-        if value == current_value {
+        if value == base {
             Action::MoveTo {
                 row: next_row,
                 col: next_col,
             }
         } else {
             Action::Commit { row, col, value }
+        }
+    }
+
+    /// `Ctrl+S` 专用：提交但不移动选中格，然后请求保存。
+    fn finish_edit_and_save(&mut self) -> Action {
+        let row = self.row;
+        let col = self.col;
+        let value = std::mem::take(&mut self.buffer);
+        let base = std::mem::take(&mut self.base);
+        self.editing = false;
+        self.cursor = 0;
+        if value == base {
+            Action::RequestSave
+        } else {
+            Action::CommitThenSave { row, col, value }
         }
     }
 

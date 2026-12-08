@@ -445,13 +445,34 @@ fn ctrl_s_requests_save_in_navigation() {
 }
 
 #[test]
-fn ctrl_s_in_edit_is_ignored() {
-    // 编辑态不直接保存：先提交再保存，避免保存半截状态。
+fn ctrl_s_in_edit_commits_then_saves() {
+    // 编辑态 Ctrl+S：先落值、再保存，不会丢正在输入的内容。
     let mut st = EditState::new(3, 3);
-    st.select(0, 0);
+    st.select(1, 1);
     st.on_key(Key::F2, "abc");
-    assert_eq!(st.on_key(Key::CtrlS, "abc"), Action::None);
-    assert!(st.is_editing());
+    st.on_key(Key::Char('X'), "abc");
+    assert_eq!(
+        st.on_key(Key::CtrlS, "abc"),
+        Action::CommitThenSave {
+            row: 1,
+            col: 1,
+            value: "abcX".to_string(),
+        }
+    );
+    assert!(!st.is_editing());
+    assert_eq!(st.buffer(), "");
+    assert_eq!(st.selection(), (1, 1)); // 不移动
+}
+
+#[test]
+fn ctrl_s_in_edit_without_change_just_requests_save() {
+    let mut st = EditState::new(3, 3);
+    st.select(1, 1);
+    st.on_key(Key::F2, "abc");
+    assert_eq!(st.on_key(Key::CtrlS, "abc"), Action::RequestSave);
+    assert!(!st.is_editing());
+    assert_eq!(st.buffer(), "");
+    assert_eq!(st.selection(), (1, 1));
 }
 
 #[test]
@@ -501,15 +522,41 @@ fn shrinking_to_empty_resets_selection() {
 }
 
 #[test]
-fn select_while_editing_discards_buffer() {
+fn click_away_commits_pending_edit() {
+    // 点走即提交：双击进入编辑、打字后点另一格，输入不会丢。
     let mut st = EditState::new(5, 5);
     st.select(2, 2);
     st.on_key(Key::F2, "abc");
     st.on_key(Key::Char('X'), "abc");
-    st.select(0, 1);
+    assert_eq!(
+        st.select(0, 1),
+        Action::Commit {
+            row: 2,
+            col: 2,
+            value: "abcX".to_string(),
+        }
+    );
     assert!(!st.is_editing());
     assert_eq!(st.buffer(), "");
     assert_eq!(st.selection(), (0, 1));
+}
+
+#[test]
+fn click_away_without_change_does_not_commit() {
+    let mut st = EditState::new(5, 5);
+    st.select(2, 2);
+    st.on_key(Key::F2, "abc");
+    assert_eq!(st.select(0, 1), Action::None);
+    assert!(!st.is_editing());
+    assert_eq!(st.buffer(), "");
+    assert_eq!(st.selection(), (0, 1));
+}
+
+#[test]
+fn click_without_edit_returns_no_commit() {
+    let mut st = EditState::new(5, 5);
+    assert_eq!(st.select(2, 2), Action::None);
+    assert_eq!(st.selection(), (2, 2));
 }
 
 #[test]

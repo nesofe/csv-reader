@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::address::CellAddr;
 use super::json::{jarr, jdelim, jstr};
 use super::{delim_label, fmt_size, open_doc, usage_error, CliError};
-use crate::core::{split_row, Doc, Enc};
+use crate::core::{split_row, Doc, Enc, OpenError};
 use crate::write::{EditSession, SaveReport};
 
 const INFO_USAGE: &str = "csv-reader info <文件> [--json]";
@@ -308,6 +308,23 @@ pub fn inspect(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// xls / ods 只读（REQ-070）：在打印任何「修改 / 追加」摘要之前就拒绝，
+/// 避免用户误以为即将写盘。扩展名口径与 `write::kind_of` 保持一致。
+fn ensure_writable_format(d: &Doc) -> Result<(), CliError> {
+    let ext = d
+        .path()
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "xls" | "ods") {
+        return Err(CliError::Open(OpenError::Unsupported(
+            "该格式暂不支持保存，可以查看或用其他工具转换".to_string(),
+        )));
+    }
+    Ok(())
+}
+
 pub fn set(args: &[String]) -> Result<(), CliError> {
     let mut file: Option<String> = None;
     let mut cell: Option<String> = None;
@@ -347,6 +364,7 @@ pub fn set(args: &[String]) -> Result<(), CliError> {
     let addr = CellAddr::parse(addr_s)?;
 
     let mut d = open_doc(&file)?;
+    ensure_writable_format(&d)?;
     if addr.row >= d.row_count() {
         return Err(CliError::Validation(format!(
             "单元格地址越界：{} 的行号 {} 超出范围（文件共 {} 行）",
@@ -386,10 +404,11 @@ pub fn set(args: &[String]) -> Result<(), CliError> {
         return Ok(());
     }
 
-    println!("修改: {} = {value:?}（原值 {old:?}）", addr.display());
     let mut session = EditSession::new(&d);
     session.set_cell(addr.row, addr.col, value.to_string())?;
-    commit_save(&mut d, &mut session)?;
+    let report = commit_save(&mut d, &mut session)?;
+    println!("修改: {} = {value:?}（原值 {old:?}）", addr.display());
+    print_save_report(&report);
 
     // 契约 1.1：remap 后必须真的读到新文件。CSV 可在同一进程回读验证；
     // xlsx 的 remap 不重新解析（core 契约），由重新打开的进程确认。
@@ -413,8 +432,12 @@ fn commit_save(d: &mut Doc, session: &mut EditSession) -> Result<SaveReport, Cli
     d.unmap();
     let result = session.save(None);
     d.remap();
-    let report = result?;
+    result.map_err(CliError::from)
+}
 
+/// 保存成功后才打印摘要，避免「修改 / 追加」先出现、随后才报写盘失败。
+/// `warnings` 必须走 stderr（日期无法识别等降级提示的唯一出口）。
+fn print_save_report(report: &SaveReport) {
     println!("已保存: {}", report.target.display());
     if let Some(backup) = &report.backup {
         println!("备份: {}", backup.display());
@@ -423,7 +446,6 @@ fn commit_save(d: &mut Doc, session: &mut EditSession) -> Result<SaveReport, Cli
     for warning in &report.warnings {
         eprintln!("警告：{warning}");
     }
-    Ok(report)
 }
 
 pub fn append(args: &[String]) -> Result<(), CliError> {
@@ -456,10 +478,16 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
         .ok_or_else(|| usage_error(format!("缺少 --row，例如 \"a,b,c\"\n用法：{APPEND_USAGE}")))?;
 
     let mut d = open_doc(&file)?;
+    ensure_writable_format(&d)?;
+    let rows_before = d.row_count();
     // xlsx 没有分隔符概念，追加行按逗号解析；xls/ods 会在 append_row 里
     // 以 NotSupported 拒绝（exit 3），不会走到落盘。
     let delim = d.delimiter().unwrap_or(',');
     let fields = split_row(&row_text, delim);
+
+    let mut session = EditSession::new(&d);
+    session.append_row(fields.clone())?;
+    let report = commit_save(&mut d, &mut session)?;
 
     println!("文件: {}", d.path().display());
     println!(
@@ -467,7 +495,10 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
         d.encoding(),
         delim_label(d.delimiter())
     );
-    println!("当前行数: {}，追加后: {}", d.row_count(), d.row_count() + 1);
+    println!(
+        "追加前: {rows_before} 行，追加后: {} 行",
+        report.rows_written
+    );
     println!(
         "追加位置: 最后一个有内容的行之后（REQ-066）；按当前分隔符解析出 {} 个字段：",
         fields.len()
@@ -475,10 +506,7 @@ pub fn append(args: &[String]) -> Result<(), CliError> {
     for (i, f) in fields.iter().enumerate() {
         println!("  {:>2} | {f:?}", i + 1);
     }
-
-    let mut session = EditSession::new(&d);
-    session.append_row(fields)?;
-    commit_save(&mut d, &mut session)?;
+    print_save_report(&report);
 
     if !d.is_workbook() {
         let total = d.row_count();

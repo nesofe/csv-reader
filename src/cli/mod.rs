@@ -201,7 +201,26 @@ fn fault_injection(args: &[String]) -> Option<i32> {
     }
 }
 
+/// Rust 默认忽略 SIGPIPE；stdout 被 `| head` 之类提前关闭时 `println!` 会 panic。
+/// 恢复系统默认行为（按 SIGPIPE 退出），与常规 Unix CLI 一致。Windows 无此信号。
+#[cfg(unix)]
+fn restore_sigpipe() {
+    extern "C" {
+        fn signal(signum: i32, handler: Option<extern "C" fn(i32)>) -> Option<extern "C" fn(i32)>;
+    }
+    const SIGPIPE: i32 = 13;
+    // SIG_DFL 是空函数指针，用 None 表示。
+    unsafe {
+        signal(SIGPIPE, None);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
+
 pub fn run(args: &[String]) -> i32 {
+    restore_sigpipe();
+
     if args.is_empty() {
         // 无参数由 main 打开 GUI；这里只防御直接调用。
         print!("{USAGE}");

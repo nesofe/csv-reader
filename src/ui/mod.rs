@@ -28,7 +28,7 @@ use eframe::egui;
 
 use crate::core::{Doc, ScanState};
 use crate::edit::{self, Action};
-use crate::view::Search;
+use crate::view::{self, Cmp, Filter, Filters, Search, Sort};
 use crate::write::{EditSession, SaveReport, WriteError};
 
 mod config;
@@ -82,6 +82,45 @@ pub struct App {
     search_focus: bool,
     /// 关键字变化后，等第一个命中出现时自动跳过去
     search_jump_pending: bool,
+    /// 列筛选 / 排序（D 组）
+    filters: Filters,
+    sort: Option<Sort>,
+    /// 筛选/排序后的视图缓存：只在筛选/排序/文档/表头变化时重算，绝不每帧算
+    view: Option<ViewCache>,
+    /// 列筛选弹窗
+    filter_dialog: Option<FilterDialog>,
+}
+
+/// 一次视图重算的结果（Doc 原始行号 + 通过筛选的追加行下标）。
+struct ViewCache {
+    /// 过滤/排序后的 Doc 数据行（0-based，含表头偏移后的原始行号）
+    doc_rows: Vec<usize>,
+    /// 通过筛选的追加行下标（session.appended_rows() 的下标）
+    appended: Vec<usize>,
+    /// 是否真的做了过滤/排序；false 时 doc_rows 为空、按原始顺序显示
+    active: bool,
+    /// 构建时 Doc 的尺寸，用于检测文档变化后重算
+    rows: usize,
+    cols: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    Values,
+    Contains,
+    Compare,
+}
+
+/// 列筛选弹窗的状态。
+struct FilterDialog {
+    col: usize,
+    mode: FilterMode,
+    values: Vec<(String, bool)>,
+    contains: String,
+    cmp: Cmp,
+    operand: String,
+    capped: bool,
+    error: Option<String>,
 }
 
 /// 关窗弹窗的三个选择。
@@ -206,6 +245,10 @@ impl Default for App {
             search_current_col: false,
             search_focus: false,
             search_jump_pending: false,
+            filters: Filters::new(),
+            sort: None,
+            view: None,
+            filter_dialog: None,
         }
     }
 }
@@ -244,6 +287,7 @@ impl App {
                 self.search_current_col = false;
                 self.search_jump_pending = false;
                 self.doc = Some(d);
+                self.rebuild_view();
             }
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -290,6 +334,7 @@ impl App {
         }
         self.close_confirm_window(ui);
         self.save_as_window(ui);
+        self.filter_window(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -705,6 +750,7 @@ impl App {
                 }
                 // 撤销追加行后行数会变；内容也变了，搜索必须重扫
                 self.search.invalidate();
+                self.rebuild_appended_view();
                 self.refresh_edit_dimensions();
             }
             Action::RequestSave => self.save_now(),
@@ -745,6 +791,23 @@ impl App {
         };
         match result {
             Ok(()) => {
+                self.rebuild_appended_view();
+                // 新追加的行可能不满足当前筛选：清掉筛选，别让用户「加了却看不见」
+                let appended_index = self
+                    .session
+                    .as_ref()
+                    .map(|session| session.appended_rows().len().saturating_sub(1))
+                    .unwrap_or(0);
+                let visible = self
+                    .view
+                    .as_ref()
+                    .map(|view| view.appended.contains(&appended_index))
+                    .unwrap_or(true);
+                if !visible && self.filters.is_active() {
+                    self.filters.clear_all();
+                    self.rebuild_view();
+                    self.show_info("已清除筛选，以显示新追加的行".to_string());
+                }
                 self.refresh_edit_dimensions();
                 let last = self.edit.dimensions().0.saturating_sub(1);
                 let _ = self.edit.select(last, 0);
@@ -791,23 +854,111 @@ impl App {
         self.cell_display_value(row, col)
     }
 
+    /// 重算视图缓存。**只在**筛选/排序/文档/表头/追加行变化时调用，绝不每帧。
+    fn rebuild_view(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.view = None;
+            return;
+        };
+        let first = usize::from(self.header_row);
+        let active = self.filters.is_active() || self.sort.is_some();
+        let doc_rows = if active {
+            view::visible_rows_from(doc, &self.filters, self.sort.as_ref(), first)
+        } else {
+            Vec::new()
+        };
+        let appended = match self.session.as_ref() {
+            Some(session) => session
+                .appended_rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, fields)| self.filters.row_matches(fields))
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.view = Some(ViewCache {
+            doc_rows,
+            appended,
+            active,
+            rows: doc.row_count(),
+            cols: doc.col_count(),
+        });
+    }
+
+    /// 只重算「追加行是否通过筛选」，复用已算好的 Doc 行序列。
+    ///
+    /// 追加/撤销追加时 Doc 没变，不该为一行追加把百万行再过滤一遍。
+    fn rebuild_appended_view(&mut self) {
+        let Some(mut view) = self.view.take() else {
+            self.rebuild_view();
+            return;
+        };
+        let appended = match self.session.as_ref() {
+            Some(session) => session
+                .appended_rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, fields)| self.filters.row_matches(fields))
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
+        view.appended = appended;
+        self.view = Some(view);
+    }
+
+    /// 视图里显示的 Doc 数据行数（不含追加行）。
+    fn view_doc_len(&self) -> usize {
+        match &self.view {
+            Some(view) if view.active => view.doc_rows.len(),
+            _ => self
+                .doc
+                .as_ref()
+                .map(|doc| table::display_rows(doc.row_count(), self.header_row))
+                .unwrap_or(0),
+        }
+    }
+
+    /// 显示行 → Doc 原始行号（数据行）。落在追加行返回 None。
+    fn doc_row_at_view(&self, display_row: usize) -> Option<usize> {
+        match &self.view {
+            Some(view) if view.active => view.doc_rows.get(display_row).copied(),
+            _ => {
+                let doc = self.doc.as_ref()?;
+                let row = display_row + usize::from(self.header_row);
+                (row < doc.row_count()).then_some(row)
+            }
+        }
+    }
+
+    /// 显示行 → 追加行下标（session.appended_rows() 的下标）。
+    fn appended_at_view(&self, display_row: usize) -> Option<usize> {
+        let k = display_row.checked_sub(self.view_doc_len())?;
+        self.view.as_ref()?.appended.get(k).copied()
+    }
+
+    /// 当前视图的总显示行数（Doc 可见数据行 + 可见追加行）。
+    fn display_row_count(&self) -> usize {
+        self.view_doc_len()
+            + self
+                .view
+                .as_ref()
+                .map(|view| view.appended.len())
+                .unwrap_or(0)
+    }
+
     /// 显示行 → 会话/Doc 的绝对行号（追加行排在 Doc 全部行之后）。
     fn absolute_row(&self, row: usize) -> usize {
-        let Some(doc) = self.doc.as_ref() else {
-            return row;
-        };
-        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
-        if row < doc_rows {
-            table::doc_row_of(row, self.header_row)
-        } else {
-            // 起点以会话的 appended_start() 为准，不假设计算
-            let start = self
-                .session
-                .as_ref()
-                .map(|session| session.appended_start())
-                .unwrap_or_else(|| doc.row_count());
-            start + (row - doc_rows)
+        if let Some(doc_row) = self.doc_row_at_view(row) {
+            return doc_row;
         }
+        if let Some(index) = self.appended_at_view(row) {
+            if let Some(session) = &self.session {
+                return session.appended_start() + index;
+            }
+        }
+        row
     }
 
     /// 单元格当前显示值：先看未保存的编辑，再回落到追加行 / `Doc`。
@@ -815,17 +966,17 @@ impl App {
         let Some(doc) = self.doc.as_ref() else {
             return String::new();
         };
-        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
-        let appended_field = if row < doc_rows {
-            None
-        } else {
-            self.session
-                .as_ref()
-                .and_then(|session| session.appended_rows().get(row - doc_rows))
-                .and_then(|fields| fields.get(col))
-                .cloned()
-        };
-        let abs_row = self.absolute_row(row);
+        let doc_row = self.doc_row_at_view(row);
+        let appended_index = self.appended_at_view(row);
+        let abs_row = doc_row
+            .or_else(|| {
+                appended_index.and_then(|index| {
+                    self.session
+                        .as_ref()
+                        .map(|session| session.appended_start() + index)
+                })
+            })
+            .unwrap_or(row);
         if let Some(value) = self
             .session
             .as_ref()
@@ -833,14 +984,24 @@ impl App {
         {
             return value.to_string();
         }
-        if let Some(value) = appended_field {
-            return value;
+        if let Some(index) = appended_index {
+            if let Some(fields) = self
+                .session
+                .as_ref()
+                .and_then(|session| session.appended_rows().get(index))
+            {
+                return fields.get(col).cloned().unwrap_or_default();
+            }
         }
-        doc.page(abs_row, 1)
-            .into_iter()
-            .next()
-            .and_then(|cells| cells.get(col).cloned())
-            .unwrap_or_default()
+        if let Some(doc_row) = doc_row {
+            return doc
+                .page(doc_row, 1)
+                .into_iter()
+                .next()
+                .and_then(|cells| cells.get(col).cloned())
+                .unwrap_or_default();
+        }
+        String::new()
     }
 
     /// 只读时尝试编辑：给出具体中文原因（REQ-065 / REQ-070）。
@@ -878,6 +1039,16 @@ impl App {
 
     /// 处理表格本帧的单击 / 双击。点走即提交由 `EditState::select` 负责。
     fn handle_table_clicks(&mut self) {
+        if let Some(col) = self.table.take_filter_click() {
+            self.open_filter(col);
+            return;
+        }
+        if let Some(col) = self.table.take_header_click() {
+            self.sort = view::toggle_sort(self.sort, col);
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
+            return;
+        }
         if let Some((row, col)) = self.table.take_double_click() {
             if !self.edit_enabled() {
                 self.show_edit_blocked();
@@ -905,12 +1076,7 @@ impl App {
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
-        let rows = table::display_rows(doc.row_count(), self.header_row)
-            + self
-                .session
-                .as_ref()
-                .map(|session| session.appended_rows().len())
-                .unwrap_or(0);
+        let rows = self.display_row_count();
         let ncols = doc.col_count();
         self.edit.set_dimensions(rows, ncols);
         sync_edit_view(&self.edit, &mut self.table);
@@ -926,6 +1092,7 @@ impl App {
         {
             self.reload_doc();
         } else {
+            self.rebuild_view();
             self.refresh_edit_dimensions();
         }
     }
@@ -959,6 +1126,7 @@ impl App {
                         .select(sel_row.min(rows - 1), sel_col.min(ncols - 1));
                 }
                 self.table.ensure_cols(ncols);
+                self.rebuild_view();
                 sync_edit_view(&self.edit, &mut self.table);
                 self.search.invalidate();
                 self.error = None;
@@ -994,6 +1162,166 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
+    }
+
+    /// 全部追加/文档行数（未筛选），工具栏显示「视图 N / 共 M 行」用。
+    fn total_display_rows(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map(|doc| table::display_rows(doc.row_count(), self.header_row))
+            .unwrap_or(0)
+            + self
+                .session
+                .as_ref()
+                .map(|session| session.appended_rows().len())
+                .unwrap_or(0)
+    }
+
+    /// 打开某列的筛选弹窗：先扫一遍该列的值（有上限），再按现有筛选预填。
+    fn open_filter(&mut self, col: usize) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let first = usize::from(self.header_row);
+        let (values, capped) = distinct_column_values(doc, col, first, 50_000, 200);
+        let existing = self.filters.get(col).cloned();
+        let mut dialog = FilterDialog {
+            col,
+            mode: FilterMode::Values,
+            values: values
+                .into_iter()
+                .map(|value| {
+                    let checked = matches!(
+                        &existing,
+                        Some(Filter::Values(values)) if values.iter().any(|v| v == &value)
+                    );
+                    (value, checked)
+                })
+                .collect(),
+            contains: String::new(),
+            cmp: Cmp::Eq,
+            operand: String::new(),
+            capped,
+            error: None,
+        };
+        match existing {
+            Some(Filter::Contains(text)) => {
+                dialog.mode = FilterMode::Contains;
+                dialog.contains = text;
+            }
+            Some(Filter::Compare(cmp, operand)) => {
+                dialog.mode = FilterMode::Compare;
+                dialog.cmp = cmp;
+                dialog.operand = operand;
+            }
+            Some(Filter::Values(_)) | None => {}
+        }
+        self.filter_dialog = Some(dialog);
+    }
+
+    fn filter_window(&mut self, ui: &mut egui::Ui) {
+        let Some(mut dialog) = self.filter_dialog.take() else {
+            return;
+        };
+        let column_name = self
+            .column_titles()
+            .get(dialog.col)
+            .cloned()
+            .unwrap_or_default();
+        let mut apply = false;
+        let mut clear = false;
+        let mut cancel = false;
+        egui::Window::new(format!("筛选：{column_name}"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut dialog.mode, FilterMode::Values, "勾选值");
+                    ui.radio_value(&mut dialog.mode, FilterMode::Contains, "包含");
+                    ui.radio_value(&mut dialog.mode, FilterMode::Compare, "比较");
+                });
+                match dialog.mode {
+                    FilterMode::Values => {
+                        if dialog.values.is_empty() {
+                            ui.label("这一列没有可筛选的值");
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("filter_values")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (value, checked) in &mut dialog.values {
+                                    ui.checkbox(checked, value.as_str());
+                                }
+                            });
+                        if dialog.capped {
+                            ui.weak("值太多，只列出前 200 个；可用「包含」筛选全表");
+                        }
+                    }
+                    FilterMode::Contains => {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.contains)
+                                .hint_text("包含文本（不区分大小写）")
+                                .desired_width(260.0),
+                        );
+                    }
+                    FilterMode::Compare => {
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("filter_cmp")
+                                .selected_text(cmp_label(dialog.cmp))
+                                .show_ui(ui, |ui| {
+                                    for cmp in
+                                        [Cmp::Eq, Cmp::Ne, Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge]
+                                    {
+                                        ui.selectable_value(&mut dialog.cmp, cmp, cmp_label(cmp));
+                                    }
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dialog.operand)
+                                    .hint_text("操作数")
+                                    .desired_width(160.0),
+                            );
+                        });
+                    }
+                }
+                if let Some(err) = &dialog.error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("应用").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("清除此列筛选").clicked() {
+                        clear = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            return;
+        }
+        if clear {
+            self.filters.clear(dialog.col);
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
+            return;
+        }
+        if apply {
+            match build_filter(&dialog) {
+                Ok(filter) => {
+                    self.filters.set(dialog.col, filter);
+                    self.rebuild_view();
+                    self.refresh_edit_dimensions();
+                    return;
+                }
+                Err(message) => dialog.error = Some(message),
+            }
+        }
+        self.filter_dialog = Some(dialog);
     }
 
     /// 打开/聚焦搜索框（Ctrl+F）。
@@ -1050,11 +1378,31 @@ impl App {
             return None;
         }
         let first = usize::from(self.header_row);
-        (doc_row >= first).then(|| doc_row - first)
+        if doc_row < first {
+            return None;
+        }
+        match &self.view {
+            Some(view) if view.active => view.doc_rows.iter().position(|&row| row == doc_row),
+            _ => Some(doc_row - first),
+        }
     }
 
     /// 跳到当前命中：选中并滚到可视区；命中的是表头行则跳过。
+    ///
+    /// 命中行可能被列筛选藏起来：这时先清筛选，否则会跳到看不见的行（接线要求 3）。
     fn jump_search(&mut self) {
+        if self.search.count() == 0 {
+            return;
+        }
+        if self.filters.is_active() {
+            if let Some((doc_row, _)) = self.search.current() {
+                if self.display_row_for_doc_row(doc_row).is_none() {
+                    self.filters.clear_all();
+                    self.rebuild_view();
+                    self.refresh_edit_dimensions();
+                }
+            }
+        }
         let count = self.search.count();
         for _ in 0..count.max(1) {
             let Some((doc_row, col)) = self.search.current() else {
@@ -1167,6 +1515,8 @@ impl App {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let mut append_clicked = false;
+        let mut clear_filters = false;
+        let mut clear_sort = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
@@ -1185,12 +1535,7 @@ impl App {
                                 ui.colored_label(ERR_COLOR, "解析失败（原因见下方）");
                             }
                             _ => {
-                                let rows = table::display_rows(d.row_count(), self.header_row)
-                                    + self
-                                        .session
-                                        .as_ref()
-                                        .map(|session| session.appended_rows().len())
-                                        .unwrap_or(0);
+                                let rows = self.display_row_count();
                                 let rows_text = if self.header_row && d.row_count() > 0 {
                                     format!("{rows} 行数据（+1 行表头）")
                                 } else {
@@ -1238,6 +1583,32 @@ impl App {
                 {
                     append_clicked = true;
                 }
+                if self.filters.is_active() {
+                    if ui.button("清除筛选").clicked() {
+                        clear_filters = true;
+                    }
+                }
+                if let Some(sort) = self.sort {
+                    let name = self
+                        .column_titles()
+                        .get(sort.col)
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.label(format!(
+                        "排序：{name} {}",
+                        if sort.desc { "降序" } else { "升序" }
+                    ));
+                    if ui.button("清除排序").clicked() {
+                        clear_sort = true;
+                    }
+                }
+                if self.filters.is_active() || self.sort.is_some() {
+                    ui.label(format!(
+                        "视图 {} / 共 {} 行",
+                        self.display_row_count(),
+                        self.total_display_rows()
+                    ));
+                }
                 if let Some(msg) = &self.config_warn {
                     ui.colored_label(WARN_COLOR, msg);
                 }
@@ -1250,8 +1621,20 @@ impl App {
         if append_clicked {
             self.append_row();
         }
+        if clear_filters {
+            self.filters.clear_all();
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
+        }
+        if clear_sort {
+            self.sort = None;
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
+        }
         if changed {
             self.persist_prefs();
+            self.rebuild_view();
+            self.refresh_edit_dimensions();
         }
     }
 
@@ -1333,6 +1716,15 @@ impl App {
     }
 
     fn draw_table(&mut self, ui: &mut egui::Ui) {
+        // 视图缓存过期（文档尺寸变了 / 扫描完成 / remap 后）就重算一次
+        let stale = match (self.view.as_ref(), self.doc.as_ref()) {
+            (Some(view), Some(doc)) => view.rows != doc.row_count() || view.cols != doc.col_count(),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if stale {
+            self.rebuild_view();
+        }
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
@@ -1342,10 +1734,7 @@ impl App {
             ui.label("文件没有可显示的内容");
             return;
         }
-        let doc_rows = table::display_rows(row_count, self.header_row);
-        let session = self.session.as_ref();
-        let appended = session.map(|s| s.appended_rows()).unwrap_or(&[]);
-        let rows = doc_rows + appended.len();
+        let rows = self.display_row_count();
         if rows == 0 {
             // 表头仍然要显示，只是没有数据行（REQ-021）
             ui.label("文件只有表头，没有数据行");
@@ -1355,6 +1744,17 @@ impl App {
         }
         sync_edit_view(&self.edit, &mut self.table);
         let titles = self.column_titles();
+        let session = self.session.as_ref();
+        let appended = session
+            .map(|session| session.appended_rows())
+            .unwrap_or(&[]);
+        let view = self.view.as_ref();
+        let doc_view = view.and_then(|view| view.active.then_some(view.doc_rows.as_slice()));
+        let appended_indices = view.map(|view| view.appended.as_slice()).unwrap_or(&[]);
+        let filter_active: Vec<bool> = (0..ncols)
+            .map(|col| self.filters.is_active_for(col))
+            .collect();
+        let sort_indicator = self.sort.map(|sort| (sort.col, sort.desc));
         let hits: &[(usize, usize)] = if self.search_open {
             self.search.hits()
         } else {
@@ -1372,6 +1772,10 @@ impl App {
             &titles,
             session,
             appended,
+            doc_view,
+            appended_indices,
+            &filter_active,
+            sort_indicator,
             hits,
             current_hit,
         );
@@ -1391,11 +1795,7 @@ impl App {
     }
 
     fn goto_window(&mut self, ui: &mut egui::Ui) {
-        let total_rows = self
-            .doc
-            .as_ref()
-            .map(|d| table::display_rows(d.row_count(), self.header_row))
-            .unwrap_or(0);
+        let total_rows = self.display_row_count();
         let titles = self.column_titles();
 
         let mut open = self.goto.visible;
@@ -1493,6 +1893,91 @@ impl App {
             }
         }
         self.goto.visible = open;
+    }
+}
+
+/// 扫一列（跳过表头）的去重值，供筛选弹窗勾选。
+///
+/// 有上限：最多看 `max_rows` 行、收 `max_values` 个值——这是弹窗打开时的一次性
+/// 扫描，不能为百万行文件全表扫（超出的部分提示用「包含/比较」筛选）。
+fn distinct_column_values(
+    doc: &Doc,
+    col: usize,
+    first_data_row: usize,
+    max_rows: usize,
+    max_values: usize,
+) -> (Vec<String>, bool) {
+    let total = doc.row_count();
+    let mut values = std::collections::BTreeSet::new();
+    let mut pos = first_data_row.min(total);
+    let mut capped = false;
+    let start = pos;
+    while pos < total && pos - start < max_rows {
+        let want = 4096.min(total - pos);
+        let page = doc.page(pos, want);
+        if page.is_empty() {
+            break;
+        }
+        let got = page.len();
+        for cells in &page {
+            if let Some(cell) = cells.get(col) {
+                values.insert(cell.clone());
+                if values.len() > max_values {
+                    capped = true;
+                    break;
+                }
+            }
+        }
+        pos += got;
+        if capped {
+            break;
+        }
+    }
+    (values.into_iter().collect(), capped)
+}
+
+fn build_filter(dialog: &FilterDialog) -> Result<Filter, String> {
+    match dialog.mode {
+        FilterMode::Values => {
+            let values: Vec<String> = dialog
+                .values
+                .iter()
+                .filter(|(_, checked)| *checked)
+                .map(|(value, _)| value.clone())
+                .collect();
+            if values.is_empty() {
+                Err("请至少勾选一个值".to_string())
+            } else {
+                Ok(Filter::Values(values))
+            }
+        }
+        FilterMode::Contains => {
+            let text = dialog.contains.trim();
+            if text.is_empty() {
+                Err("请输入要包含的文本".to_string())
+            } else {
+                Ok(Filter::Contains(text.to_string()))
+            }
+        }
+        FilterMode::Compare => {
+            let operand = dialog.operand.trim();
+            if operand.is_empty() {
+                Err("请输入比较操作数".to_string())
+            } else {
+                Ok(Filter::Compare(dialog.cmp, operand.to_string()))
+            }
+        }
+    }
+}
+
+fn cmp_label(cmp: Cmp) -> &'static str {
+    match cmp {
+        Cmp::Eq => "等于",
+        Cmp::Ne => "不等于",
+        Cmp::Lt => "小于",
+        Cmp::Le => "小于等于",
+        Cmp::Gt => "大于",
+        Cmp::Ge => "大于等于",
     }
 }
 
@@ -2312,6 +2797,226 @@ mod tests {
             texts.iter().any(|t| t == "第 1 / 共 2 个"),
             "搜索框应显示计数：{texts:?}"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选只改视图不删行() {
+        let path = temp_csv("filter", "城市,备注\n北京,1\n上海,2\n北京,3\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert_eq!(app.display_row_count(), 3);
+
+        app.filters.set(0, Filter::Values(vec!["北京".to_string()]));
+        app.rebuild_view();
+        assert_eq!(app.doc.as_ref().unwrap().row_count(), 4, "文档行数不变");
+        assert_eq!(app.display_row_count(), 2, "视图只剩 2 行");
+        assert_eq!(app.doc_row_at_view(0), Some(1));
+        assert_eq!(app.doc_row_at_view(1), Some(3));
+        assert_eq!(app.cell_display_value(0, 0), "北京");
+        assert_eq!(app.cell_display_value(1, 0), "北京");
+
+        // 渲染：上海不出现，北京恰好两处
+        let (_, texts) = frame(&mut app, egui::vec2(1200.0, 720.0));
+        assert!(!texts.iter().any(|t| t == "上海"), "{texts:?}");
+        assert_eq!(
+            texts.iter().filter(|t| t.as_str() == "北京").count(),
+            2,
+            "{texts:?}"
+        );
+
+        // 清除筛选后恢复
+        app.filters.clear_all();
+        app.rebuild_view();
+        assert_eq!(app.display_row_count(), 3);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选视图里编辑落到正确的文档行() {
+        let path = temp_csv("filter-edit", "城市,备注\n北京,1\n上海,2\n北京,3\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.filters.set(0, Filter::Values(vec!["北京".to_string()]));
+        app.rebuild_view();
+        app.refresh_edit_dimensions();
+
+        // 显示行 1 = 文档行 3
+        app.edit.select(1, 0);
+        app.feed_key(edit::Key::Char('X'));
+        app.feed_key(edit::Key::Enter);
+        let session = app.session.as_ref().unwrap();
+        assert_eq!(session.edited_cell(3, 0), Some("X"));
+        assert_eq!(session.edited_cell(1, 0), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选后搜索跳转会清掉筛选() {
+        let path = temp_csv("filter-search", "城市,备注\n北京,1\n上海,2\n北京,3\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.filters.set(0, Filter::Values(vec!["北京".to_string()]));
+        app.rebuild_view();
+        app.refresh_edit_dimensions();
+
+        app.open_search();
+        app.search.set_query("上海");
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 1);
+        app.jump_search();
+        assert!(!app.filters.is_active(), "命中被筛掉时必须清筛选");
+        assert_eq!(app.edit.selection(), (1, 0), "清筛选后上海在显示行 1");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选值去重跳过表头() {
+        let path = temp_csv("filter-values", "城市\n北京\n上海\n北京\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        let doc = app.doc.as_ref().unwrap();
+        let (values, capped) = distinct_column_values(doc, 0, 1, 50_000, 200);
+        assert!(!capped);
+        assert_eq!(values, vec!["上海".to_string(), "北京".to_string()]);
+        assert!(!values.iter().any(|v| v == "城市"), "表头不应进值列表");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选条件校验() {
+        let dialog = |mode: FilterMode| FilterDialog {
+            col: 0,
+            mode,
+            values: Vec::new(),
+            contains: String::new(),
+            cmp: Cmp::Eq,
+            operand: String::new(),
+            capped: false,
+            error: None,
+        };
+
+        // 勾选值：一个都没勾 → 拒绝
+        let mut d = dialog(FilterMode::Values);
+        assert!(build_filter(&d).is_err());
+        d.values.push(("北京".to_string(), true));
+        d.values.push(("上海".to_string(), false));
+        assert_eq!(
+            build_filter(&d).unwrap(),
+            Filter::Values(vec!["北京".to_string()])
+        );
+
+        // 包含：空文本拒绝
+        let mut d = dialog(FilterMode::Contains);
+        assert!(build_filter(&d).is_err());
+        d.contains = "北".to_string();
+        assert_eq!(
+            build_filter(&d).unwrap(),
+            Filter::Contains("北".to_string())
+        );
+
+        // 比较：空操作数拒绝
+        let mut d = dialog(FilterMode::Compare);
+        assert!(build_filter(&d).is_err());
+        d.operand = "9".to_string();
+        assert_eq!(
+            build_filter(&d).unwrap(),
+            Filter::Compare(Cmp::Eq, "9".to_string())
+        );
+    }
+
+    #[test]
+    fn 点击表头三态排序() {
+        let path = temp_csv("sort-cycle", "v\nbanana\napple\ncherry\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(app.sort, Some(Sort::new(0)), "第一次点击升序");
+        assert_eq!(app.cell_display_value(0, 0), "apple");
+        assert_eq!(app.cell_display_value(1, 0), "banana");
+        assert_eq!(app.cell_display_value(2, 0), "cherry");
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(
+            app.sort,
+            Some(Sort { col: 0, desc: true }),
+            "第二次点击降序"
+        );
+        assert_eq!(app.cell_display_value(0, 0), "cherry");
+        assert_eq!(app.cell_display_value(2, 0), "apple");
+
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        assert_eq!(app.sort, None, "第三次点击取消排序");
+        assert_eq!(app.cell_display_value(0, 0), "banana", "恢复原始行序");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 排序后编辑落到正确的文档行() {
+        let path = temp_csv("sort-edit", "v\nbanana\napple\ncherry\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+
+        // 升序后显示行 0 = 文档行 2（apple）
+        assert_eq!(app.doc_row_at_view(0), Some(2));
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('X'));
+        app.feed_key(edit::Key::Enter);
+        let session = app.session.as_ref().unwrap();
+        assert_eq!(session.edited_cell(2, 0), Some("X"));
+        assert_eq!(session.edited_cell(1, 0), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 筛选与排序叠加且在界面按顺序渲染() {
+        let path = temp_csv("filter-sort", "v\nbanana\napple\ncherry\ndate\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        // 只保留含 'a' 的值（banana/apple/date），再按降序
+        app.filters.set(0, Filter::Contains("a".to_string()));
+        app.rebuild_view();
+        app.sort = Some(Sort { col: 0, desc: true });
+        app.rebuild_view();
+        app.refresh_edit_dimensions();
+
+        assert_eq!(app.display_row_count(), 3);
+        assert_eq!(app.cell_display_value(0, 0), "date");
+        assert_eq!(app.cell_display_value(1, 0), "banana");
+        assert_eq!(app.cell_display_value(2, 0), "apple");
+
+        let (_, texts) = frame(&mut app, egui::vec2(1200.0, 720.0));
+        let order: Vec<&str> = texts
+            .iter()
+            .map(String::as_str)
+            .filter(|t| ["date", "banana", "apple"].contains(t))
+            .collect();
+        assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
 
         let _ = std::fs::remove_file(&path);
     }

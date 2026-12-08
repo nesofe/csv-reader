@@ -161,6 +161,16 @@ mod tests {
     }
 
     #[test]
+    fn contains_non_ascii_case_insensitive() {
+        let temp = Temp::new();
+        let path = temp.write_text("ci.csv", "v\ncafé\nCAFÉ\ncafe\n");
+        let doc = open(&path);
+        let mut filters = Filters::new();
+        filters.set(0, Filter::Contains("café".into()));
+        assert_eq!(visible_rows_from(&doc, &filters, None, 1), vec![1, 2]);
+    }
+
+    #[test]
     fn compare_uses_numeric_when_both_sides_are_numbers() {
         let temp = Temp::new();
         let doc = open(&data_csv(&temp));

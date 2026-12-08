@@ -353,6 +353,18 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_case_insensitive_search_matches_accented_uppercase() {
+        let temp = Temp::new();
+        let path = temp.write_text("ci.csv", "h\ncafé\nCAFÉ\ncafe\n");
+        let doc = open(&path);
+        let mut search = Search::new();
+        search.set_query("café");
+        search.run_all(&doc);
+        assert_eq!(search.count(), 2, "café 与 CAFÉ 都应命中");
+        assert_eq!(search.hits(), &[(1, 0), (2, 0)]);
+    }
+
+    #[test]
     fn scope_current_column_only_reduces_hits_and_restricts_column() {
         let temp = Temp::new();
         let path = temp.write_text("c.csv", "城市,备注\n北京,北京\n上海,北京\n北京,无\n");

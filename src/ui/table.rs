@@ -63,6 +63,8 @@ pub struct TableView {
     /// 本帧单击/双击命中的显示坐标，由 App 取走处理。
     click: Option<(usize, usize)>,
     double_click: Option<(usize, usize)>,
+    /// 本帧点了哪一列表头的筛选图标
+    filter_click: Option<usize>,
 }
 
 impl Default for TableView {
@@ -82,6 +84,7 @@ impl Default for TableView {
             edit_cursor: 0,
             click: None,
             double_click: None,
+            filter_click: None,
         }
     }
 }
@@ -102,6 +105,7 @@ impl TableView {
         self.edit_cursor = 0;
         self.click = None;
         self.double_click = None;
+        self.filter_click = None;
     }
 
     /// 同步选中格与编辑缓冲（App 每帧调用）。
@@ -126,6 +130,11 @@ impl TableView {
     /// 本帧双击命中的显示坐标（取走即清空）。
     pub fn take_double_click(&mut self) -> Option<(usize, usize)> {
         self.double_click.take()
+    }
+
+    /// 本帧点了哪一列的筛选图标（取走即清空）。
+    pub fn take_filter_click(&mut self) -> Option<usize> {
+        self.filter_click.take()
     }
 
     /// 键盘移动选中格后，若目标不在可视区就把表滚过去。
@@ -179,11 +188,15 @@ impl TableView {
         titles: &[String],
         session: Option<&EditSession>,
         appended: &[Vec<String>],
+        doc_view: Option<&[usize]>,
+        appended_indices: &[usize],
+        filter_active: &[bool],
         hits: &[(usize, usize)],
         current_hit: Option<(usize, usize)>,
     ) {
         self.click = None;
         self.double_click = None;
+        self.filter_click = None;
         let ncols = doc.col_count().max(titles.len());
         self.ensure_cols(ncols);
         if ncols == 0 {
@@ -191,8 +204,10 @@ impl TableView {
         }
         // rows 可以为 0（只有表头）：表头照画，表体为空（REQ-021）。
         // 追加行（未保存）排在 Doc 的数据行后面，一起算进可视区。
-        let doc_rows = display_rows(doc.row_count(), header_row);
-        let rows = doc_rows + appended.len();
+        let doc_rows = doc_view
+            .map(|rows| rows.len())
+            .unwrap_or_else(|| display_rows(doc.row_count(), header_row));
+        let rows = doc_rows + appended_indices.len();
         let header_off = doc_row_of(0, header_row);
 
         // 本帧使用一份宽度快照，避免绘制闭包里再借 &mut self。
@@ -274,13 +289,18 @@ impl TableView {
                 return;
             }
 
-            // 一帧只取一次数：只取可视行（REQ-045）。追加行不在 Doc 里。
-            let first_doc = first.min(doc_rows);
-            let last_doc = last.min(doc_rows);
-            let page = if last_doc > first_doc {
-                doc.page(header_off + first_doc, last_doc - first_doc)
+            // 未过滤/排序时按块取数；过滤/排序后行不连续，只能逐行取。
+            let (first_doc, page) = if doc_view.is_none() {
+                let fd = first.min(doc_rows);
+                let ld = last.min(doc_rows);
+                let page = if ld > fd {
+                    doc.page(header_off + fd, ld - fd)
+                } else {
+                    Vec::new()
+                };
+                (fd, page)
             } else {
-                Vec::new()
+                (0, Vec::new())
             };
             let painter = ui.painter();
             let vx0 = viewport.min.x;
@@ -319,20 +339,33 @@ impl TableView {
                 let appended_start = session
                     .map(|s| s.appended_start())
                     .unwrap_or_else(|| doc.row_count());
-                let abs_row = if i < doc_rows {
-                    header_off + i
-                } else {
-                    appended_start + (i - doc_rows)
-                };
-                let cells = if i < doc_rows {
-                    page.get(i - first_doc)
+                let doc_row = if i < doc_rows {
+                    Some(match doc_view {
+                        Some(view_rows) => view_rows[i],
+                        None => header_off + i,
+                    })
                 } else {
                     None
                 };
-                let appended_row = if i < doc_rows {
+                let cells_owned: Option<Vec<String>> = match doc_row {
+                    Some(row) if doc_view.is_some() => doc.page(row, 1).into_iter().next(),
+                    _ => None,
+                };
+                let cells: Option<&[String]> = match doc_row {
+                    Some(_) if doc_view.is_some() => cells_owned.as_deref(),
+                    Some(_) => page.get(i - first_doc).map(|cells| cells.as_slice()),
+                    None => None,
+                };
+                let appended_index = if i < doc_rows {
                     None
                 } else {
-                    appended.get(i - doc_rows)
+                    appended_indices.get(i - doc_rows).copied()
+                };
+                let appended_row = appended_index.and_then(|k| appended.get(k));
+                let abs_row = match (doc_row, appended_index) {
+                    (Some(row), _) => row,
+                    (None, Some(k)) => appended_start + k,
+                    (None, None) => header_off + i,
                 };
                 // 搜索命中：hits 按 (行, 列) 升序，二分查找；Some(true)=当前命中
                 let hit_at = |c: usize| -> Option<bool> {
@@ -467,8 +500,10 @@ impl TableView {
             text_color,
             line,
             accent,
+            filter_active,
             &head_font,
         );
+        self.handle_header_clicks(ui, header_rect, &widths, ncols, h_used, frozen_w);
         self.handle_resize(
             ui,
             doc,
@@ -485,6 +520,44 @@ impl TableView {
         );
     }
 
+    /// 表头筛选图标点击（排序的标题点击下一步再加）。
+    fn handle_header_clicks(
+        &mut self,
+        ui: &mut egui::Ui,
+        header_rect: Rect,
+        widths: &[f32],
+        ncols: usize,
+        h: f32,
+        frozen_w: f32,
+    ) {
+        let frozen = self.freeze_first;
+        let frozen_right = header_rect.left() + ROW_NUM_W + frozen_w;
+        for c in 0..ncols {
+            let screen_right = if frozen && c == 0 {
+                frozen_right
+            } else {
+                header_rect.left() + col_x(widths, c) + widths[c] - h
+            };
+            if screen_right > header_rect.right() {
+                continue;
+            }
+            // 被冻结区盖住的列不响应
+            if !(frozen && c == 0) && screen_right - 6.0 <= frozen_right {
+                continue;
+            }
+            let icon = Rect::from_min_max(
+                pos2(screen_right - 22.0, header_rect.top()),
+                pos2(screen_right - 6.0, header_rect.bottom()),
+            );
+            if ui
+                .interact(icon, ui.scope_id().with(("col_filter", c)), Sense::click())
+                .clicked()
+            {
+                self.filter_click = Some(c);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_header(
         &self,
@@ -499,6 +572,7 @@ impl TableView {
         text_color: Color32,
         line: Color32,
         accent: Color32,
+        filter_active: &[bool],
         font: &FontId,
     ) {
         let painter = ui.painter();
@@ -517,6 +591,8 @@ impl TableView {
             }
             let title = titles.get(c).map(String::as_str).unwrap_or("");
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
+            let active = filter_active.get(c).copied().unwrap_or(false);
+            paint_filter_icon(painter, cell, active, accent, text_color);
         }
 
         // 冻结区：行号列表头（#）+ 冻结首列
@@ -534,6 +610,8 @@ impl TableView {
             }
             let title = titles.first().map(String::as_str).unwrap_or("");
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
+            let active = filter_active.first().copied().unwrap_or(false);
+            paint_filter_icon(painter, cell, active, accent, text_color);
         }
         painter.vline(
             rect.left() + ROW_NUM_W + frozen_w - 0.5,
@@ -945,6 +1023,23 @@ fn paint_clipped_text(
     painter
         .with_clip_rect(rect.shrink2(vec2(CELL_PAD * 0.5, 1.0)))
         .galley(pos, galley, color);
+}
+
+/// 表头右侧的筛选小三角（激活时用强调色）。
+fn paint_filter_icon(
+    painter: &Painter,
+    cell: Rect,
+    active: bool,
+    accent: Color32,
+    text_color: Color32,
+) {
+    painter.text(
+        pos2(cell.right() - 11.0, cell.center().y),
+        egui::Align2::CENTER_CENTER,
+        "▼",
+        FontId::proportional(9.0),
+        if active { accent } else { text_color },
+    );
 }
 
 /// 搜索命中的底色：普通命中黄色，当前命中用强调色。

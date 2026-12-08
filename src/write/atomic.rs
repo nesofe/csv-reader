@@ -165,22 +165,18 @@ fn map_rename_error(target: &Path, e: io::Error) -> WriteError {
     use std::io::ErrorKind;
     let code = e.raw_os_error();
     // Windows: ERROR_SHARING_VIOLATION(32) / ERROR_LOCK_VIOLATION(33) —— 被 Excel 占用；
-    // 1224 = ERROR_USER_MAPPED_FILE，本进程的 mmap 还没释放。
-    if matches!(code, Some(1224)) {
+    // 1224 = ERROR_USER_MAPPED_FILE —— 本进程的 mmap 还没释放（调用方漏了 unmap）。
+    if matches!(code, Some(32) | Some(33) | Some(1224)) {
         return WriteError::Permission(format!(
-            "文件仍被程序的内存映射占用，无法替换 {}。请关闭文件后重试；原文件未被修改",
+            "文件正被占用，请关闭后重试；原文件未被修改（{}）",
             target.display()
         ));
     }
-    if matches!(code, Some(32) | Some(33)) {
-        return WriteError::Permission(format!(
-            "文件正被 Excel 等程序占用，请关闭后重试；原文件未被修改（{}）",
-            target.display()
-        ));
-    }
+    // Windows ERROR_ACCESS_DENIED(5) 在 rename 阶段通常也是被占用 / 映射未释放，
+    // 或只读属性（已在 ensure_target_writable 提前拦掉）。一律给人话，不抛内部错误。
     if matches!(code, Some(5) | Some(1) | Some(13)) || e.kind() == ErrorKind::PermissionDenied {
         return WriteError::Permission(format!(
-            "没有写入权限或文件只读，无法替换 {}；原文件未被修改",
+            "文件正被占用或没有写入权限，请关闭后重试；原文件未被修改（{}）",
             target.display()
         ));
     }
@@ -241,4 +237,24 @@ fn stamp_format_is_fixed_width() {
     assert_eq!(format_stamp(1_767_882_622), "20260108-143022");
     // 1970-01-01 00:00:00 UTC
     assert_eq!(format_stamp(0), "19700101-000000");
+}
+
+#[cfg(test)]
+#[test]
+fn occupied_error_codes_are_permission_with_human_message() {
+    for code in [5i32, 32, 33, 1224] {
+        let err = map_rename_error(
+            Path::new("C:/tmp/a.xlsx"),
+            io::Error::from_raw_os_error(code),
+        );
+        assert!(
+            matches!(err, WriteError::Permission(_)),
+            "错误码 {code} 必须映射为 Permission（不能是内部错误），实际 {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("占用") && text.contains("关闭后重试"),
+            "错误码 {code} 的文案应是「文件正被占用，请关闭后重试」，实际：{text}"
+        );
+    }
 }

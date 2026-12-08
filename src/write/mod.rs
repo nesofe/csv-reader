@@ -356,6 +356,11 @@ impl EditSession {
 
     /// 保存。`target == None` 表示覆盖原文件（保存前先做 `.bak-时间戳` 备份）。
     ///
+    /// **调用方必须保证保存前已经 unmap 当前 `Doc`**（Windows 上内存映射未释放时，
+    /// rename 覆盖会被拒；core 的 `unmap()/remap()` 见契约 1.1）。本会话持有的是快照，
+    /// `save()` 不访问 `Doc`；若调用方忘了 unmap，会得到 `Permission`
+    /// 「文件正被占用，请关闭后重试」，原文件不会被修改。
+    ///
     /// 实现要求：
     /// 1. 先写临时文件，再原子替换 —— 禁止原地覆写（写一半断电会毁原文件）；
     /// 2. 保存失败时**不动原文件**，改动保留在会话里（REQ-064）；
@@ -653,16 +658,10 @@ fn map_io_error(path: &Path, e: std::io::Error) -> WriteError {
     use std::io::ErrorKind;
     let code = e.raw_os_error();
     // Windows: ERROR_SHARING_VIOLATION(32) / ERROR_LOCK_VIOLATION(33) —— 被 Excel 占用；
-    // 1224 = ERROR_USER_MAPPED_FILE，本进程的 mmap 还没释放（保存前必须 drop Doc）。
-    if matches!(code, Some(1224)) {
+    // 1224 = ERROR_USER_MAPPED_FILE —— 本进程的 mmap 还没释放（保存前必须 unmap Doc）。
+    if matches!(code, Some(32) | Some(33) | Some(1224)) {
         return WriteError::Permission(format!(
-            "文件仍被程序的内存映射占用，无法写入 {}。请关闭文件后重试；原文件未被修改",
-            path.display()
-        ));
-    }
-    if matches!(code, Some(32) | Some(33)) {
-        return WriteError::Permission(format!(
-            "文件正被 Excel 等程序占用，请关闭后重试；原文件未被修改（{}）",
+            "文件正被占用，请关闭后重试；原文件未被修改（{}）",
             path.display()
         ));
     }

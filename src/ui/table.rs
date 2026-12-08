@@ -56,10 +56,9 @@ pub struct TableView {
     visible_cols: (usize, usize),
     /// 当前选中格（显示坐标，表头不计）。
     pub selection: (usize, usize),
-    /// 是否在编辑态，以及要画在格子里的缓冲/光标（由 App 的 EditState 同步）。
-    pub editing: bool,
-    pub edit_buffer: String,
-    pub edit_cursor: usize,
+    /// 上一帧的表格视口 / 横纵滚动量（定位单元格编辑框用）。
+    last_viewport: Rect,
+    last_offset: Vec2,
     /// 本帧单击/双击命中的显示坐标，由 App 取走处理。
     click: Option<(usize, usize)>,
     double_click: Option<(usize, usize)>,
@@ -81,9 +80,8 @@ impl Default for TableView {
             visible_rows: (0, 0),
             visible_cols: (0, 0),
             selection: (0, 0),
-            editing: false,
-            edit_buffer: String::new(),
-            edit_cursor: 0,
+            last_viewport: Rect::NOTHING,
+            last_offset: Vec2::ZERO,
             click: None,
             double_click: None,
             filter_click: None,
@@ -103,27 +101,43 @@ impl TableView {
         self.visible_rows = (0, 0);
         self.visible_cols = (0, 0);
         self.selection = (0, 0);
-        self.editing = false;
-        self.edit_buffer.clear();
-        self.edit_cursor = 0;
+        self.last_viewport = Rect::NOTHING;
+        self.last_offset = Vec2::ZERO;
         self.click = None;
         self.double_click = None;
         self.filter_click = None;
         self.header_click = None;
     }
 
-    /// 同步选中格与编辑缓冲（App 每帧调用）。
-    pub fn sync_edit_view(
-        &mut self,
-        selection: (usize, usize),
-        editing: bool,
-        buffer: String,
-        cursor: usize,
-    ) {
+    /// 同步选中格（App 每帧调用）。编辑缓冲由 `egui::TextEdit` 自己持有。
+    pub fn sync_selection(&mut self, selection: (usize, usize)) {
         self.selection = selection;
-        self.editing = editing;
-        self.edit_buffer = buffer;
-        self.edit_cursor = cursor;
+    }
+
+    /// 选中格在屏幕上的矩形（用于把 TextEdit 放到格子里）。
+    pub fn cell_screen_rect(&self, row: usize, col: usize) -> Option<Rect> {
+        let viewport = self.last_viewport;
+        if !viewport.is_positive() {
+            return None;
+        }
+        let (first, last) = self.visible_rows;
+        if row < first || row >= last {
+            return None;
+        }
+        let y = viewport.top() + row as f32 * ROW_H - self.last_offset.y;
+        let x = if self.freeze_first && col == 0 {
+            viewport.left() + ROW_NUM_W
+        } else {
+            viewport.left() + col_x(&self.widths, col) - self.last_offset.x
+        };
+        let width = self.widths.get(col).copied().unwrap_or(COL_DEFAULT);
+        let rect = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H));
+        viewport.intersects(rect).then_some(rect)
+    }
+
+    /// 表体可视区（编辑框裁剪用）。
+    pub fn body_clip_rect(&self) -> Rect {
+        self.last_viewport
     }
 
     /// 本帧单击命中的显示坐标（取走即清空）。
@@ -206,6 +220,7 @@ impl TableView {
         appended_indices: &[usize],
         filter_active: &[bool],
         sort: Option<(usize, bool)>,
+        editing_cell: Option<(usize, usize)>,
         hits: &[(usize, usize)],
         current_hit: Option<(usize, usize)>,
     ) {
@@ -287,9 +302,6 @@ impl TableView {
         let mut visible = (0usize, 0usize);
         let mut visible_cols = (0usize, 0usize);
         let sel = self.selection;
-        let editing = self.editing;
-        let edit_buffer = self.edit_buffer.clone();
-        let edit_cursor = self.edit_cursor;
 
         let out = scroll.show_viewport(&mut body_ui, |ui, viewport| {
             h_used = viewport.min.x;
@@ -411,18 +423,8 @@ impl TableView {
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
-                    let text = cell_at(c);
-                    if is_sel && editing {
-                        paint_edit_cell(
-                            painter,
-                            rect,
-                            &edit_buffer,
-                            edit_cursor,
-                            &body_font,
-                            text_color,
-                            accent,
-                        );
-                    } else {
+                    if editing_cell != Some((i, c)) {
+                        let text = cell_at(c);
                         paint_clipped_text(painter, rect, text, &body_font, text_color, Align::Min);
                     }
                     if is_sel {
@@ -459,18 +461,8 @@ impl TableView {
                     if is_sel {
                         painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
                     }
-                    let text = cell_at(0);
-                    if is_sel && editing {
-                        paint_edit_cell(
-                            painter,
-                            rect,
-                            &edit_buffer,
-                            edit_cursor,
-                            &body_font,
-                            text_color,
-                            accent,
-                        );
-                    } else {
+                    if editing_cell != Some((i, 0)) {
+                        let text = cell_at(0);
                         paint_clipped_text(painter, rect, text, &body_font, text_color, Align::Min);
                     }
                     if is_sel {
@@ -492,6 +484,8 @@ impl TableView {
 
         self.visible_rows = visible;
         self.visible_cols = visible_cols;
+        self.last_viewport = out.inner_rect;
+        self.last_offset = vec2(h_used, v_used);
         self.handle_clicks(
             ui,
             out.inner_rect,
@@ -1001,51 +995,6 @@ pub fn hit_cell(
         }
     }
     None
-}
-
-/// 画编辑缓冲 + 光标（光标在缓冲中间时横向滚动，保证可见）。
-fn paint_edit_cell(
-    painter: &Painter,
-    rect: Rect,
-    buffer: &str,
-    cursor: usize,
-    font: &FontId,
-    color: Color32,
-    accent: Color32,
-) {
-    if rect.width() <= 2.0 * CELL_PAD {
-        return;
-    }
-    let max_w = (rect.width() - 2.0 * CELL_PAD).max(1.0);
-    let cursor = cursor.min(buffer.len());
-    let prefix_w = painter
-        .layout_no_wrap(buffer[..cursor].to_string(), font.clone(), color)
-        .size()
-        .x;
-    let full_w = painter
-        .layout_no_wrap(buffer.to_string(), font.clone(), color)
-        .size()
-        .x;
-    // 光标超出可视区时把文本向左推，最多推到尾部对齐
-    let shift = (prefix_w - max_w).clamp(0.0, (full_w - max_w).max(0.0));
-    let clip = rect.shrink2(vec2(CELL_PAD * 0.5, 1.0));
-    let painter = painter.with_clip_rect(clip);
-    let text_x = rect.left() + CELL_PAD - shift;
-    let mut job = LayoutJob::simple(buffer.to_string(), font.clone(), color, f32::INFINITY);
-    job.break_on_newline = false;
-    let galley = painter.layout_job(job);
-    painter.galley(
-        pos2(text_x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        color,
-    );
-    let cursor_x =
-        (text_x + prefix_w).clamp(rect.left() + CELL_PAD * 0.5, rect.right() - CELL_PAD * 0.5);
-    painter.vline(
-        cursor_x,
-        rect.shrink(2.0).y_range(),
-        Stroke::new(1.0, accent),
-    );
 }
 
 /// 单行文本 + 「…」截断，并裁到单元格内（REQ-040：长内容不撑破布局）。

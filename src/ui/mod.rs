@@ -89,6 +89,17 @@ pub struct App {
     view: Option<ViewCache>,
     /// 列筛选弹窗
     filter_dialog: Option<FilterDialog>,
+    /// 单元格编辑框的文本（由 egui::TextEdit 持有；IME/光标/选区原生支持）
+    edit_text: String,
+    /// 进入编辑后请求一次焦点
+    edit_focus: bool,
+    /// 撤销栈的 UI 映射：Some(显示格) = 改单元格，None = 追加行。
+    /// 只用于「Ctrl+Z 后把光标带回被撤销的格」。
+    undo_cells: Vec<Option<(usize, usize)>>,
+    /// 「打开文件」路径弹窗；Some = 打开
+    open_dialog: Option<String>,
+    open_focus: bool,
+    open_error: Option<String>,
 }
 
 /// 一次视图重算的结果（Doc 原始行号 + 通过筛选的追加行下标）。
@@ -249,6 +260,12 @@ impl Default for App {
             sort: None,
             view: None,
             filter_dialog: None,
+            edit_text: String::new(),
+            edit_focus: false,
+            undo_cells: Vec::new(),
+            open_dialog: None,
+            open_focus: false,
+            open_error: None,
         }
     }
 }
@@ -286,6 +303,13 @@ impl App {
                 self.search_case = false;
                 self.search_current_col = false;
                 self.search_jump_pending = false;
+                self.filters.clear_all();
+                self.sort = None;
+                self.filter_dialog = None;
+                self.view = None;
+                self.edit_text.clear();
+                self.edit_focus = false;
+                self.undo_cells.clear();
                 self.doc = Some(d);
                 self.rebuild_view();
             }
@@ -335,6 +359,7 @@ impl App {
         self.close_confirm_window(ui);
         self.save_as_window(ui);
         self.filter_window(ui);
+        self.open_window(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -364,7 +389,7 @@ impl App {
         }
         if self.edit.is_editing() {
             let (row, col) = self.edit.selection();
-            return self.edit.buffer() != self.cell_display_value(row, col);
+            return self.edit_text != self.cell_display_value(row, col);
         }
         false
     }
@@ -389,20 +414,30 @@ impl App {
     }
 
     /// 把正在编辑的缓冲提交掉（关窗保存 / 另存为前用）。
-    fn commit_pending_edit(&mut self) {
+    /// 提交正在编辑的文本并退出编辑态（关窗/保存/点击别处/搜索前用）。
+    ///
+    /// 文本由 `egui::TextEdit` 持有，不能走状态机的旧缓冲：读 `edit_text`，
+    /// 再让状态机退出编辑（返回值基于旧缓冲，丢弃）。
+    fn commit_editing_text(&mut self) {
         if !self.edit.is_editing() {
             return;
         }
         let (row, col) = self.edit.selection();
-        let action = self.edit.select(row, col);
-        self.apply_edit_action(action);
+        let value = std::mem::take(&mut self.edit_text);
+        let _ = self.edit.select(row, col);
+        self.edit_focus = false;
+        let current = self.cell_display_value(row, col);
+        if value != current {
+            self.commit_cell(row, col, value);
+        }
+        sync_edit_view(&self.edit, &mut self.table);
     }
 
     /// 执行关窗弹窗的选择。
     fn resolve_close(&mut self, choice: CloseChoice, ctx: &egui::Context) {
         match choice {
             CloseChoice::Save => {
-                self.commit_pending_edit();
+                self.commit_editing_text();
                 self.save_now();
                 if !self.is_dirty() {
                     self.allow_close = true;
@@ -713,6 +748,35 @@ impl App {
         if doc.col_count() == 0 || doc.row_count() == 0 {
             return;
         }
+        if self.edit.is_editing() {
+            // 文本、IME、光标、选区、复制粘贴都归 TextEdit；这里只抢提交类按键
+            let shift = ctx.input(|i| i.modifiers.shift);
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                self.feed_key(if shift {
+                    edit::Key::ShiftEnter
+                } else {
+                    edit::Key::Enter
+                });
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                self.feed_key(if shift {
+                    edit::Key::ShiftTab
+                } else {
+                    edit::Key::Tab
+                });
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.feed_key(edit::Key::Esc);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+                self.feed_key(edit::Key::CtrlS);
+            }
+            return;
+        }
+
         for key in collect_edit_keys(ctx) {
             self.feed_key(key);
         }
@@ -720,6 +784,42 @@ impl App {
 
     /// 把一个逻辑按键喂给状态机并执行动作（测试也直接调它）。
     fn feed_key(&mut self, key: edit::Key) {
+        if self.edit.is_editing() {
+            // 文本/光标/IME 由 TextEdit 负责，这里只处理提交类按键；
+            // Char 分支是给测试直接驱动用的（真实 UI 不会走到）。
+            match key {
+                edit::Key::Enter => {
+                    self.commit_editing_text();
+                    self.feed_key(edit::Key::Enter);
+                }
+                edit::Key::ShiftEnter => {
+                    self.commit_editing_text();
+                    self.feed_key(edit::Key::ShiftEnter);
+                }
+                edit::Key::Tab => {
+                    self.commit_editing_text();
+                    self.feed_key(edit::Key::Tab);
+                }
+                edit::Key::ShiftTab => {
+                    self.commit_editing_text();
+                    self.feed_key(edit::Key::ShiftTab);
+                }
+                edit::Key::CtrlS => {
+                    self.commit_editing_text();
+                    self.save_now();
+                }
+                edit::Key::Esc => {
+                    let _ = self.edit.on_key(edit::Key::Esc, "");
+                    self.edit_text.clear();
+                    self.edit_focus = false;
+                    sync_edit_view(&self.edit, &mut self.table);
+                    self.search.invalidate();
+                }
+                edit::Key::Char(ch) => self.edit_text.push(ch),
+                _ => {}
+            }
+            return;
+        }
         // 只读：编辑类按键一律拦下并给原因；导航键仍然可用（REQ-065 / REQ-070）
         if !self.edit_enabled() && is_edit_entry_key(key) {
             self.show_edit_blocked();
@@ -732,11 +832,15 @@ impl App {
 
     fn apply_edit_action(&mut self, action: Action) {
         match action {
-            Action::None
-            | Action::StartEdit
-            | Action::StartEditOverwrite
-            | Action::Cancel
-            | Action::MoveTo { .. } => {}
+            Action::StartEdit | Action::StartEditOverwrite => {
+                self.edit_text = self.edit.buffer().to_string();
+                self.edit_focus = true;
+            }
+            Action::Cancel => {
+                self.edit_text.clear();
+                self.edit_focus = false;
+            }
+            Action::None | Action::MoveTo { .. } => {}
             Action::Commit { row, col, value } => self.commit_cell(row, col, value),
             Action::CommitThenSave { row, col, value } => {
                 // 契约：先落值、再保存；不移动选中格
@@ -745,13 +849,31 @@ impl App {
             }
             Action::ClearCell { row, col } => self.commit_cell(row, col, String::new()),
             Action::Undo => {
-                if let Some(session) = self.session.as_mut() {
-                    session.undo();
-                }
+                let undone = self
+                    .session
+                    .as_mut()
+                    .map(|session| session.undo())
+                    .unwrap_or(false);
+                let target = if undone {
+                    self.undo_cells.pop().flatten()
+                } else {
+                    None
+                };
                 // 撤销追加行后行数会变；内容也变了，搜索必须重扫
                 self.search.invalidate();
                 self.rebuild_appended_view();
                 self.refresh_edit_dimensions();
+                // P3：光标跟随被撤销的单元格
+                if let Some((row, col)) = target {
+                    let (rows, cols) = self.edit.dimensions();
+                    if rows > 0 && cols > 0 {
+                        let row = row.min(rows - 1);
+                        let col = col.min(cols - 1);
+                        let _ = self.edit.select(row, col);
+                        sync_edit_view(&self.edit, &mut self.table);
+                        self.table.reveal(row, col);
+                    }
+                }
             }
             Action::RequestSave => self.save_now(),
         }
@@ -771,7 +893,10 @@ impl App {
             None => return,
         };
         match result {
-            Ok(()) => self.search.invalidate(),
+            Ok(()) => {
+                self.undo_cells.push(Some((row, col)));
+                self.search.invalidate();
+            }
             Err(err) => self.show_info(err.to_string()),
         }
     }
@@ -791,6 +916,7 @@ impl App {
         };
         match result {
             Ok(()) => {
+                self.undo_cells.push(None);
                 self.rebuild_appended_view();
                 // 新追加的行可能不满足当前筛选：清掉筛选，别让用户「加了却看不见」
                 let appended_index = self
@@ -1054,7 +1180,8 @@ impl App {
                 self.show_edit_blocked();
                 return;
             }
-            // 编辑中双击另一格：先把旧格提交（select 返回 Commit），再进入新格
+            // 编辑中双击另一格：先提交旧格的 TextEdit 文本，再进入新格
+            self.commit_editing_text();
             let action = self.edit.select(row, col);
             self.apply_edit_action(action);
             let current = self.cell_display_value(row, col);
@@ -1067,6 +1194,7 @@ impl App {
             if self.edit.is_editing() && (row, col) == self.edit.selection() {
                 return;
             }
+            self.commit_editing_text();
             let action = self.edit.select(row, col);
             self.apply_edit_action(action);
         }
@@ -1092,6 +1220,7 @@ impl App {
         {
             self.reload_doc();
         } else {
+            self.undo_cells.clear();
             self.rebuild_view();
             self.refresh_edit_dimensions();
         }
@@ -1121,6 +1250,7 @@ impl App {
                 self.doc = Some(doc);
                 self.session = None;
                 self.edit = edit::EditState::new(rows, ncols);
+                self.undo_cells.clear();
                 if rows > 0 && ncols > 0 {
                     self.edit
                         .select(sel_row.min(rows - 1), sel_col.min(ncols - 1));
@@ -1217,6 +1347,73 @@ impl App {
             Some(Filter::Values(_)) | None => {}
         }
         self.filter_dialog = Some(dialog);
+    }
+
+    /// 「打开文件」路径弹窗（零依赖，替代系统文件对话框）。
+    fn open_window(&mut self, ui: &mut egui::Ui) {
+        let Some(mut path) = self.open_dialog.clone() else {
+            return;
+        };
+        let mut open = false;
+        let mut cancel = false;
+        egui::Window::new("打开文件")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label("输入文件路径（支持 csv / tsv / txt / xlsx / xls / ods）：");
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut path)
+                        .desired_width(440.0)
+                        .hint_text("例如 C:\\data\\a.csv"),
+                );
+                if self.open_focus {
+                    resp.request_focus();
+                    self.open_focus = false;
+                }
+                if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                    open = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("打开").clicked() {
+                        open = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+                if let Some(err) = &self.open_error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
+            });
+        self.open_dialog = Some(path.clone());
+        if cancel {
+            self.open_dialog = None;
+            self.open_error = None;
+            return;
+        }
+        if open {
+            match self.open_path(&path) {
+                Ok(()) => {
+                    self.open_dialog = None;
+                    self.open_error = None;
+                }
+                Err(message) => self.open_error = Some(message),
+            }
+        }
+    }
+
+    /// 从路径打开文件；错误返回中文文案（同时 `load` 会写进 `self.error`）。
+    fn open_path(&mut self, raw: &str) -> Result<(), String> {
+        let path = raw.trim();
+        if path.is_empty() {
+            return Err("请输入文件路径".to_string());
+        }
+        self.load(path.to_string());
+        match &self.error {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
     }
 
     fn filter_window(&mut self, ui: &mut egui::Ui) {
@@ -1326,7 +1523,7 @@ impl App {
 
     /// 打开/聚焦搜索框（Ctrl+F）。
     fn open_search(&mut self) {
-        self.commit_pending_edit();
+        self.commit_editing_text();
         self.search_open = true;
         self.search_focus = true;
         self.search.set_query(&self.search_input);
@@ -1400,6 +1597,8 @@ impl App {
                     self.filters.clear_all();
                     self.rebuild_view();
                     self.refresh_edit_dimensions();
+                    // 清筛选不能静默：否则用户的筛选条件会莫名其妙消失
+                    self.show_info("已清除筛选，以显示搜索命中".to_string());
                 }
             }
         }
@@ -1409,7 +1608,7 @@ impl App {
                 return;
             };
             if let Some(display_row) = self.display_row_for_doc_row(doc_row) {
-                self.commit_pending_edit();
+                self.commit_editing_text();
                 let _ = self.edit.select(display_row, col);
                 sync_edit_view(&self.edit, &mut self.table);
                 self.table.pending_row = Some(display_row);
@@ -1516,10 +1715,14 @@ impl App {
         let mut changed = false;
         let mut append_clicked = false;
         let mut clear_filters = false;
+        let mut open_clicked = false;
         let mut clear_sort = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
+                if ui.button("打开文件…").clicked() {
+                    open_clicked = true;
+                }
                 ui.separator();
                 match &self.doc {
                     Some(d) => {
@@ -1618,6 +1821,11 @@ impl App {
                 ui.colored_label(ERR_COLOR, err);
             }
         });
+        if open_clicked {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
         if append_clicked {
             self.append_row();
         }
@@ -1663,7 +1871,7 @@ impl App {
         };
 
         match scan {
-            ScanUi::Blank => blank_state(ui),
+            ScanUi::Blank => self.blank_state(ui),
             ScanUi::Scanning { path, done, total } => {
                 let mut cancel = false;
                 ui.vertical_centered(|ui| {
@@ -1776,9 +1984,49 @@ impl App {
             appended_indices,
             &filter_active,
             sort_indicator,
+            if self.edit.is_editing() {
+                Some(self.edit.selection())
+            } else {
+                None
+            },
             hits,
             current_hit,
         );
+        self.draw_cell_editor(ui);
+    }
+
+    /// 在选中格上放一个真正的 `egui::TextEdit`：IME 中文、光标闪烁、选区、
+    /// 原生复制粘贴都由它提供；键位状态机只负责何时进入/退出与提交键。
+    fn draw_cell_editor(&mut self, ui: &mut egui::Ui) {
+        if !self.edit.is_editing() {
+            return;
+        }
+        let (row, col) = self.edit.selection();
+        let Some(rect) = self.table.cell_screen_rect(row, col) else {
+            return;
+        };
+        let clip = self.table.body_clip_rect().intersect(rect);
+        if clip.width() <= 1.0 || clip.height() <= 1.0 {
+            return;
+        }
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("cell_editor_ui")
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.set_clip_rect(clip);
+        let response = child.add(
+            egui::TextEdit::singleline(&mut self.edit_text)
+                .id_salt("cell_editor")
+                .desired_width(rect.width())
+                .font(egui::FontId::monospace(12.0))
+                .frame(egui::Frame::NONE),
+        );
+        if self.edit_focus {
+            response.request_focus();
+            self.edit_focus = false;
+        }
     }
 
     /// 列标题：表头开启时取第 1 行；关掉时是「列1 / 列2 …」（REQ-023）。
@@ -1981,15 +2229,9 @@ fn cmp_label(cmp: Cmp) -> &'static str {
     }
 }
 
-/// 把状态机的选中/缓冲同步到表格绘制层（只同步，不滚动）。
+/// 把状态机的选中格同步到表格绘制层（只同步，不滚动）。
 fn sync_edit_view(state: &edit::EditState, table: &mut TableView) {
-    let (row, col) = state.selection();
-    table.sync_edit_view(
-        (row, col),
-        state.is_editing(),
-        state.buffer().to_string(),
-        state.cursor(),
-    );
+    table.sync_selection(state.selection());
 }
 
 /// 只读时也要拦下的「进入编辑 / 改动内容」按键；导航键放行。
@@ -2064,13 +2306,25 @@ fn collect_edit_keys(ctx: &egui::Context) -> Vec<edit::Key> {
     keys
 }
 
-fn blank_state(ui: &mut egui::Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(120.0);
-        ui.heading("csv-reader");
-        ui.label("没有打开的文件");
-        ui.label("用命令行参数指定文件，或把 csv 放到 exe 同目录并命名为 sample.csv");
-    });
+impl App {
+    /// 空白状态：必须有一个能点的「打开文件」入口（REQ-011）。
+    fn blank_state(&mut self, ui: &mut egui::Ui) {
+        let mut open = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(120.0);
+            ui.heading("csv-reader");
+            ui.label("没有打开的文件");
+            if ui.button("打开文件…").clicked() {
+                open = true;
+            }
+            ui.label("也可以把文件路径作为命令行参数，或把 csv 放到 exe 同目录并命名为 sample.csv");
+        });
+        if open {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2134,6 +2388,27 @@ mod tests {
                     .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
             })
             .unwrap_or(false)
+    }
+
+    /// 用同一个 Context 跑一帧（编辑框焦点是 per-Context 的，必须复用）。
+    fn run_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.ui(ui));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                texts.push(text.galley.text().to_string());
+            }
+        }
+        output.drop_without_applying_deltas();
+        texts
     }
 
     /// 发一个「窗口 ×」事件跑一帧（测关窗拦截）。
@@ -2357,9 +2632,9 @@ mod tests {
         app.refresh_edit_dimensions();
 
         app.feed_key(edit::Key::F2);
-        assert_eq!(app.edit.buffer(), "1", "F2 应保留原值");
+        assert_eq!(app.edit_text, "1", "F2 应保留原值");
         app.feed_key(edit::Key::Char('x'));
-        assert_eq!(app.edit.buffer(), "1x");
+        assert_eq!(app.edit_text, "1x", "编辑文本由 TextEdit 持有");
         app.feed_key(edit::Key::Esc);
         assert!(!app.edit.is_editing());
         assert!(
@@ -2526,6 +2801,47 @@ mod tests {
         assert!(!app.close_confirm);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("9,2"), "关窗保存应落盘：{text:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 编辑框能接收文本事件并提交() {
+        let path = temp_csv("editor-text", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::F2);
+        assert!(app.edit.is_editing());
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        // 第一帧：把 TextEdit 建出来并请求焦点
+        run_frame(&ctx, &mut app, Vec::new());
+        // 第二帧：模拟输入法提交的文本事件（IME commit 就是 Event::Text）
+        run_frame(&ctx, &mut app, vec![egui::Event::Text("中".to_string())]);
+        assert_eq!(app.edit_text, "1中", "TextEdit 应收到文本事件");
+        assert!(app.edit.is_editing(), "输入文本不应退出编辑");
+
+        // Enter 由状态机抢下并提交
+        run_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!app.edit.is_editing(), "Enter 应提交并退出编辑");
+        assert_eq!(
+            app.session.as_ref().unwrap().edited_cell(1, 0),
+            Some("1中"),
+            "提交值应来自 TextEdit 的文本"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -2881,6 +3197,67 @@ mod tests {
     }
 
     #[test]
+    fn 仅当前列搜索命中只落在该列_ac21() {
+        let path = temp_csv("search-scope", "a,b\n北京,x\n北京,北京\nx,北京\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.open_search();
+        app.search.set_query("北京");
+        app.search_current_col = false;
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 4, "全表 4 处命中");
+
+        // 选中第 0 列，开「仅当前列」
+        app.edit.select(0, 0);
+        app.search_current_col = true;
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 2, "第 0 列 2 处");
+        assert!(
+            app.search.hits().iter().all(|(_, col)| *col == 0),
+            "命中必须全在第 0 列：{:?}",
+            app.search.hits()
+        );
+
+        // 换到第 1 列：作用域变化后应重扫
+        app.edit.select(0, 1);
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 2, "第 1 列 2 处");
+        assert!(
+            app.search.hits().iter().all(|(_, col)| *col == 1),
+            "命中必须全在第 1 列：{:?}",
+            app.search.hits()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 数值列排序_ac23() {
+        let path = temp_csv("sort-num", "v\n9\n10\n100\nabc\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        // 升序：9, 10, 100, abc（数值优先、按数值大小）
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        let values: Vec<String> = (0..4).map(|row| app.cell_display_value(row, 0)).collect();
+        assert_eq!(values, vec!["9", "10", "100", "abc"]);
+
+        // 降序：abc, 100, 10, 9
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        let values: Vec<String> = (0..4).map(|row| app.cell_display_value(row, 0)).collect();
+        assert_eq!(values, vec!["abc", "100", "10", "9"]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn 筛选值去重跳过表头() {
         let path = temp_csv("filter-values", "城市\n北京\n上海\n北京\n");
         let mut app = App::default();
@@ -3017,6 +3394,58 @@ mod tests {
             .filter(|t| ["date", "banana", "apple"].contains(t))
             .collect();
         assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 撤销后光标跟随被撤销的格() {
+        let path = temp_csv("undo-cursor", "a,b\n1,2\n3,4\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter); // 提交后选中格下移
+        app.edit.select(1, 1); // 再点去别处
+        assert_eq!(app.edit.selection(), (1, 1));
+
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(
+            app.edit.selection(),
+            (0, 0),
+            "撤销后光标应回到被撤销的单元格"
+        );
+        assert!(app
+            .session
+            .as_ref()
+            .map(|s| s.edited_cell(1, 0).is_none())
+            .unwrap_or(true));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 打开文件入口与路径校验() {
+        // 空白界面必须有可点的「打开文件」
+        let mut blank = App::default();
+        let (_, texts) = frame(&mut blank, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("打开文件")),
+            "空白窗口应有打开文件入口：{texts:?}"
+        );
+
+        assert!(blank.open_path("   ").is_err(), "空路径应报错");
+        let err = blank.open_path("/definitely/not/here.csv").unwrap_err();
+        assert!(!err.is_empty(), "不存在应给中文原因：{err}");
+        assert!(blank.doc.is_none());
+
+        let path = temp_csv("open", "a,b\n1,2\n");
+        assert!(blank.open_path(path.to_string_lossy().as_ref()).is_ok());
+        assert!(blank.doc.is_some());
+        assert_eq!(blank.doc.as_ref().unwrap().row_count(), 2);
 
         let _ = std::fs::remove_file(&path);
     }

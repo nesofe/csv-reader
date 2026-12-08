@@ -93,6 +93,9 @@ pub struct App {
     edit_text: String,
     /// 进入编辑后请求一次焦点
     edit_focus: bool,
+    /// 撤销栈的 UI 映射：Some(显示格) = 改单元格，None = 追加行。
+    /// 只用于「Ctrl+Z 后把光标带回被撤销的格」。
+    undo_cells: Vec<Option<(usize, usize)>>,
     /// 「打开文件」路径弹窗；Some = 打开
     open_dialog: Option<String>,
     open_focus: bool,
@@ -259,6 +262,7 @@ impl Default for App {
             filter_dialog: None,
             edit_text: String::new(),
             edit_focus: false,
+            undo_cells: Vec::new(),
             open_dialog: None,
             open_focus: false,
             open_error: None,
@@ -305,6 +309,7 @@ impl App {
                 self.view = None;
                 self.edit_text.clear();
                 self.edit_focus = false;
+                self.undo_cells.clear();
                 self.doc = Some(d);
                 self.rebuild_view();
             }
@@ -844,13 +849,31 @@ impl App {
             }
             Action::ClearCell { row, col } => self.commit_cell(row, col, String::new()),
             Action::Undo => {
-                if let Some(session) = self.session.as_mut() {
-                    session.undo();
-                }
+                let undone = self
+                    .session
+                    .as_mut()
+                    .map(|session| session.undo())
+                    .unwrap_or(false);
+                let target = if undone {
+                    self.undo_cells.pop().flatten()
+                } else {
+                    None
+                };
                 // 撤销追加行后行数会变；内容也变了，搜索必须重扫
                 self.search.invalidate();
                 self.rebuild_appended_view();
                 self.refresh_edit_dimensions();
+                // P3：光标跟随被撤销的单元格
+                if let Some((row, col)) = target {
+                    let (rows, cols) = self.edit.dimensions();
+                    if rows > 0 && cols > 0 {
+                        let row = row.min(rows - 1);
+                        let col = col.min(cols - 1);
+                        let _ = self.edit.select(row, col);
+                        sync_edit_view(&self.edit, &mut self.table);
+                        self.table.reveal(row, col);
+                    }
+                }
             }
             Action::RequestSave => self.save_now(),
         }
@@ -870,7 +893,10 @@ impl App {
             None => return,
         };
         match result {
-            Ok(()) => self.search.invalidate(),
+            Ok(()) => {
+                self.undo_cells.push(Some((row, col)));
+                self.search.invalidate();
+            }
             Err(err) => self.show_info(err.to_string()),
         }
     }
@@ -890,6 +916,7 @@ impl App {
         };
         match result {
             Ok(()) => {
+                self.undo_cells.push(None);
                 self.rebuild_appended_view();
                 // 新追加的行可能不满足当前筛选：清掉筛选，别让用户「加了却看不见」
                 let appended_index = self
@@ -1193,6 +1220,7 @@ impl App {
         {
             self.reload_doc();
         } else {
+            self.undo_cells.clear();
             self.rebuild_view();
             self.refresh_edit_dimensions();
         }
@@ -1222,6 +1250,7 @@ impl App {
                 self.doc = Some(doc);
                 self.session = None;
                 self.edit = edit::EditState::new(rows, ncols);
+                self.undo_cells.clear();
                 if rows > 0 && ncols > 0 {
                     self.edit
                         .select(sel_row.min(rows - 1), sel_col.min(ncols - 1));
@@ -3365,6 +3394,35 @@ mod tests {
             .filter(|t| ["date", "banana", "apple"].contains(t))
             .collect();
         assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 撤销后光标跟随被撤销的格() {
+        let path = temp_csv("undo-cursor", "a,b\n1,2\n3,4\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('9'));
+        app.feed_key(edit::Key::Enter); // 提交后选中格下移
+        app.edit.select(1, 1); // 再点去别处
+        assert_eq!(app.edit.selection(), (1, 1));
+
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(
+            app.edit.selection(),
+            (0, 0),
+            "撤销后光标应回到被撤销的单元格"
+        );
+        assert!(app
+            .session
+            .as_ref()
+            .map(|s| s.edited_cell(1, 0).is_none())
+            .unwrap_or(true));
 
         let _ = std::fs::remove_file(&path);
     }

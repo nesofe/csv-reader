@@ -19,6 +19,9 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 EXE="$CARGO_TARGET_DIR/$TARGET/release/csv-reader.exe"
 DIST="$REPO_ROOT/dist"
 
+# 与 package.sh 同一条防线：dist 若是符号链接，mkdir/cp 会写穿到外部目录。
+[[ ! -L "$DIST" ]] || die "dist 是符号链接，拒绝构建：$DIST"
+
 info "cargo build --release --target $TARGET"
 cargo build --release --target "$TARGET"
 

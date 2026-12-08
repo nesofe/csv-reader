@@ -9,6 +9,7 @@ use eframe::egui;
 mod cli;
 mod core;
 mod ui;
+mod write;
 
 const CLI_COMMANDS: &[&str] = &[
     "info", "sheets", "inspect", "set", "append", "selftest", "bench", "help", "--help", "-h",
@@ -16,6 +17,12 @@ const CLI_COMMANDS: &[&str] = &[
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 故障注入测试钩子（REQ-091）：出现在任意位置都交给 CLI 判定，
+    // 避免 `--fault-inject=internal info x.csv` 被当成文件路径去开 GUI
+    if args.iter().any(|a| a.starts_with("--fault-inject=")) {
+        std::process::exit(cli::run(&args));
+    }
 
     if let Some(first) = args.first() {
         if CLI_COMMANDS.contains(&first.as_str()) {

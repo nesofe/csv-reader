@@ -9,6 +9,7 @@ use eframe::egui;
 mod cli;
 mod core;
 mod ui;
+mod write;
 
 const CLI_COMMANDS: &[&str] = &[
     "info", "sheets", "inspect", "set", "append", "selftest", "bench", "help", "--help", "-h",

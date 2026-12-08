@@ -76,12 +76,12 @@ Windows **不允许 `rename` 覆盖仍被内存映射的文件**（`ERROR_ACCESS
 
 | 谁 | 独占文件 |
 | --- | --- |
-| lead | `src/main.rs`、`Cargo.toml`、`docs/CONTRACT.md`、`.cargo/config.toml` |
+| lead | `src/main.rs`、`docs/CONTRACT.md`、`docs/DECISIONS.md`、`docs/AC-LEDGER.md` |
+| pack | `Cargo.toml`、`.cargo/config.toml`、`build/**`、`scripts/**`、`assets/**` |
 | dev-read | `src/core/**` |
 | dev-view | `src/ui/**` |
 | dev-cli | `src/cli/**`、`tests/cli/**` |
 | qa | `tests/**`（`tests/cli/**` 除外）、`samples/**` |
-| pack | `build/**`、`scripts/**`、`assets/**` |
 
 需要动别人的文件 → 在群里问那个 owner，或者找 lead。**不许"顺手改一下"。**
 
@@ -92,8 +92,18 @@ Windows **不允许 `rename` 覆盖仍被内存映射的文件**（`ERROR_ACCESS
 - `review` 出 APPROVE / REJECT；REJECT 必须给理由 + 复现命令。
 - **合并前置条件**：先把 `main` 合进自己的分支、重跑一遍验收，把输出贴给 review。分支上绿、合完变红，是这里最常见的翻车方式。
 
+## 5.1 审查路由（重要）
+
+**审查意见直接发给对应的 dev，不经过 lead。**
+
+- `review` 的技术缺陷 → 直接 `chat_send` 给该分支的 dev，附「位置 · 现象 · 复现命令 · 期望」。
+- dev 修改后，**直接回复 review 请求复审**，同样不经过 lead。
+- 只有四类事上抛 lead：**裁决（能否覆盖 REJECT）、契约变更、合并 main、跨分支冲突/优先级**。
+- lead 能看到全部定向消息，所以不需要抄送；但**上抛的事必须显式上抛**，不能让 lead 猜。
+
 ## 6. 群聊纪律
 
 - 单条 ≤ 1500 字符，只说结论 + 文件路径。
+- 技术问题不找 lead 转达，直接找当事人。
 - 结论要落盘（代码、commit message、`docs/DECISIONS.md`），群聊不留唯一副本。
 - 交付时贴**可复现命令 + 实际输出**，不接受"我测过了"。

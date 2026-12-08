@@ -2,6 +2,31 @@
 //!
 //! 本文件负责：工具栏、扫描进度/取消、跳转对话框、偏好持久化。
 //! 表格本身（列宽、冻结、虚拟滚动）在 [`table`]。
+//!
+//! # 阻塞：后台解析失败要走 `ScanState::Failed`（契约 §1.0，4559ea7）
+//!
+//! 截至并入 main `2df5a1f`（2026-12-08），`src/core/mod.rs` 的 `ScanState`
+//! 仍是 `Idle / Scanning / Cancelled`，**没有契约要求的 `Failed(OpenError)`**，
+//! `wait_ready()` 也还是 void。核对方式：merge 后 `grep -rn "Failed(OpenError)" src/`
+//! 为空，且逐一检查全部本地分支都没有该变体；`docs/AC-LEDGER.md` 当时记的
+//! 「已修」是台账错误（lead 已更正）。
+//!
+//! 因此本文件暂时用 `Doc::scan_error()` 显示坏文件的错误：用户可见行为
+//! （中文原因、不画表格）是对的，但**错误通道不合契约**。
+//!
+//! core 落地后按下面改，然后重跑 `cargo build` / `cargo test` /
+//! `cargo build --target x86_64-pc-windows-gnu`：
+//!
+//! 1. `scan()` 匹配 `Failed(e)` → 显示 `e.to_string()`（`OpenError` 的 Display
+//!    已是中文），**不渲染表格**；
+//! 2. 失败状态下禁用所有交互入口：跳转、首行作表头、冻结首列；F4 的编辑入口
+//!    合并进来后（双击 / 打字 / F2 / Ctrl+S / 追加行）也必须在这里禁用——
+//!    坏文件能进编辑态就是在毁文件的路上加了一脚油门；
+//! 3. 删掉 `scan_error()` 旁路；改完 `grep -rn scan_error src/ui/` 只应剩注释
+//!    （core 若把它保留成便捷访问器，`src/core` 里还会命中定义，那是允许的）；
+//! 4. 把坏 xlsx 测试从「显示错误」升级为断言 `matches!(scan(), Failed(_))`
+//!    **且没有表格**（防止「既显示错误又渲染一张空表」）；
+//! 5. 三条验收命令的输出贴回群里。
 
 use std::path::Path;
 use std::time::Instant;

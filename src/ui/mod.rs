@@ -8,13 +8,27 @@
 //! `scan()` 返回 `ScanState::Failed(e)` 时：显示 `e` 的中文文案（`OpenError` 的
 //! Display），**不渲染表格**，并禁用跳转 / 表头 / 冻结等交互入口。失败必须走
 //! `Failed` 这个状态，不能用 `scan_error()` 旁路。
+//!
+//! # 保存与降级提示（REQ-062 / REQ-067）
+//!
+//! `Ctrl+S` → `doc.unmap()` → `EditSession::save(None)` → `doc.remap()`。
+//! `SaveReport.warnings` **必须逐条显示**（日期降级等静默降级的反面），
+//! 显示在底部常驻面板里，直到用户点「知道了」；保存失败同样常驻并保留改动。
+//!
+//! # 编辑（REQ-061/069）
+//!
+//! 键盘事件翻译成 [`edit::Key`] 交给 [`edit::EditState`]，只执行它产出的
+//! [`Action`]——UI 不另写一套键位。提交后写进 [`write::EditSession`]，未保存时
+//! 标题带 `*`。只读（大文件 / xls / ods）只放行导航键，编辑入口给中文提示。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
 
 use crate::core::{Doc, ScanState};
+use crate::edit::{self, Action};
+use crate::write::{EditSession, SaveReport, WriteError};
 
 mod config;
 mod goto;
@@ -39,6 +53,58 @@ pub struct App {
     table: TableView,
     goto: GotoState,
     cancel_requested: bool,
+    /// 编辑会话：首次编辑时才创建（文本文件会全量快照，不能每个文件都建）。
+    session: Option<EditSession>,
+    /// 最近一次保存的结果/错误；warnings 必须逐条展示（REQ-067）。
+    save_notice: Option<SaveNotice>,
+    /// 下一帧请求一次重绘（面板首帧按内容定高，需要第二帧才稳定）。
+    repaint_pending: bool,
+    /// 编辑/选中状态机（键位由它决定）。
+    edit: edit::EditState,
+    /// 上次设置的窗口标题，避免每帧重复发命令。
+    last_title: String,
+}
+
+/// 保存结果提示。`warnings` 非空时逐条显示，不允许只打日志。
+struct SaveNotice {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+    warnings: Vec<String>,
+    error: Option<String>,
+    /// 非保存类的提示（只读不能编辑、编辑越界等），与保存结果可以并存。
+    info: Option<String>,
+}
+
+impl SaveNotice {
+    fn from_report(report: SaveReport) -> Self {
+        Self {
+            target: report.target,
+            backup: report.backup,
+            warnings: report.warnings,
+            error: None,
+            info: None,
+        }
+    }
+
+    fn from_error(err: WriteError) -> Self {
+        Self {
+            target: PathBuf::new(),
+            backup: None,
+            warnings: Vec::new(),
+            error: Some(err.to_string()),
+            info: None,
+        }
+    }
+
+    fn from_info(msg: String) -> Self {
+        Self {
+            target: PathBuf::new(),
+            backup: None,
+            warnings: Vec::new(),
+            error: None,
+            info: Some(msg),
+        }
+    }
 }
 
 /// `Ctrl+G` 对话框状态。
@@ -97,6 +163,11 @@ impl Default for App {
             table: TableView::default(),
             goto: GotoState::default(),
             cancel_requested: false,
+            session: None,
+            save_notice: None,
+            repaint_pending: false,
+            edit: edit::EditState::new(0, 0),
+            last_title: String::new(),
         }
     }
 }
@@ -122,6 +193,10 @@ impl App {
                 self.goto.reset();
                 self.error = None;
                 self.cancel_requested = false;
+                self.session = None;
+                self.save_notice = None;
+                self.edit = edit::EditState::new(0, 0);
+                self.last_title.clear();
                 self.doc = Some(d);
             }
             Err(e) => {
@@ -141,13 +216,20 @@ impl App {
         {
             self.goto.open();
         }
+        // 键盘交给 edit::EditState（Ctrl+S 也由它产出 Action，见 feed_key）
+        self.handle_edit_keys(ui.ctx());
 
         self.toolbar(ui);
+        self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         // 失败/扫描中不弹跳转框：按钮与 Ctrl+G 都已拦住，这里再兜一层，
         // 保证「每条通路都挡住」，不会出现窗口残留。
         if self.goto.visible && !self.is_scan_failed() && !self.is_scanning() {
             self.goto_window(ui);
+        }
+        self.update_title(ui.ctx());
+        if std::mem::take(&mut self.repaint_pending) {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -162,8 +244,449 @@ impl App {
         matches!(self.doc.as_ref().map(Doc::scan), Some(ScanState::Failed(_)))
     }
 
+    /// 保存当前编辑会话：unmap → save → remap（Windows 上漏了 unmap 会「改了但存不上」）。
+    ///
+    /// 没有会话时不会为了「无改动」去建会话（文本文件建会话要全量快照）；
+    /// 但只读 / xls / ods 要给出明确中文原因（REQ-065 / REQ-070）。
+    fn save_now(&mut self) {
+        if self.session.is_none() {
+            let Some(doc) = self.doc.as_ref() else {
+                return;
+            };
+            let read_only = doc.read_only();
+            let msg = if matches!(self.ext.as_str(), "xls" | "ods") {
+                "该格式暂不支持保存，可以查看或用其他工具转换".to_string()
+            } else if read_only {
+                "文件较大，已以只读方式打开，不能保存".to_string()
+            } else {
+                // 没有改动：Ctrl+S 是空操作（不重写文件、不产生备份）
+                return;
+            };
+            self.save_notice = Some(SaveNotice::from_error(WriteError::Permission(msg)));
+            self.repaint_pending = true;
+            return;
+        }
+
+        if let Some(doc) = self.doc.as_mut() {
+            doc.unmap();
+        }
+        let result = match self.session.as_mut() {
+            Some(session) => session.save(None),
+            None => return,
+        };
+        if let Some(doc) = self.doc.as_mut() {
+            doc.remap();
+        }
+
+        match result {
+            Ok(report) => {
+                self.save_notice = Some(SaveNotice::from_report(report));
+                // xlsx 的 doc.remap() 不重新解析，必须重开 Doc，否则「文件已改、界面没变」
+                self.after_save_ok();
+            }
+            Err(err) => {
+                self.save_notice = Some(SaveNotice::from_error(err));
+            }
+        }
+        self.repaint_pending = true;
+    }
+
+    /// 底部常驻提示条：保存结果 + 逐条 warnings（REQ-067，不允许静默降级）。
+    fn save_notice_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.save_notice.as_ref() else {
+            return;
+        };
+        // 底部面板首帧按 interact_size 定高，内容多时会被裁；显式给一个够高的
+        // min_size，再 request_repaint 一次，保证 warnings 立刻逐条可见。
+        // 面板最多占窗口 40%：warnings 再多也不能把表格挤没，超出部分在面板内滚动
+        let max_height = (ui.available_height() * 0.40).max(80.0);
+        let mut rows = 2 + usize::from(notice.info.is_some());
+        if notice.error.is_some() {
+            rows += 1;
+        }
+        if !notice.warnings.is_empty() {
+            rows += 1; // 「保存提示：」标题
+        }
+        let base_height = 12.0 + 22.0 * rows as f32;
+        let warn_height =
+            (notice.warnings.len() as f32 * 22.0).min((max_height - base_height).max(0.0));
+        let min_height = (base_height + warn_height).min(max_height);
+        let mut dismiss = false;
+        egui::Panel::bottom("save_notice")
+            .min_size(min_height)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                match &notice.error {
+                    Some(err) => {
+                        ui.colored_label(ERR_COLOR, format!("保存失败：{err}"));
+                        ui.label("原有改动仍保留在界面上，可重试（Ctrl+S）。");
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("已保存：{}", notice.target.display()));
+                            if let Some(backup) = &notice.backup {
+                                ui.weak(format!("（备份 {}）", backup.display()));
+                            }
+                        });
+                    }
+                }
+                if let Some(info) = &notice.info {
+                    ui.colored_label(WARN_COLOR, info);
+                }
+                if !notice.warnings.is_empty() {
+                    ui.label("保存提示：");
+                    egui::ScrollArea::vertical()
+                        .id_salt("save_warnings")
+                        .max_height(warn_height.max(22.0))
+                        .show(ui, |ui| {
+                            for warning in &notice.warnings {
+                                ui.colored_label(WARN_COLOR, format!("• {warning}"));
+                            }
+                        });
+                }
+                if ui.button("知道了").clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss {
+            self.save_notice = None;
+        }
+    }
+
+    /// 本帧键盘 → [`edit::Key`]。跳转对话框打开时不抢键盘。
+    fn handle_edit_keys(&mut self, ctx: &egui::Context) {
+        if self.goto.visible {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if matches!(
+            doc.scan(),
+            ScanState::Scanning { .. } | ScanState::Failed(_)
+        ) {
+            return;
+        }
+        if doc.col_count() == 0 || doc.row_count() == 0 {
+            return;
+        }
+        for key in collect_edit_keys(ctx) {
+            self.feed_key(key);
+        }
+    }
+
+    /// 把一个逻辑按键喂给状态机并执行动作（测试也直接调它）。
+    fn feed_key(&mut self, key: edit::Key) {
+        // 只读：编辑类按键一律拦下并给原因；导航键仍然可用（REQ-065 / REQ-070）
+        if !self.edit_enabled() && is_edit_entry_key(key) {
+            self.show_edit_blocked();
+            return;
+        }
+        let current = self.selected_cell_value();
+        let action = self.edit.on_key(key, &current);
+        self.apply_edit_action(action);
+    }
+
+    fn apply_edit_action(&mut self, action: Action) {
+        match action {
+            Action::None
+            | Action::StartEdit
+            | Action::StartEditOverwrite
+            | Action::Cancel
+            | Action::MoveTo { .. } => {}
+            Action::Commit { row, col, value } => self.commit_cell(row, col, value),
+            Action::CommitThenSave { row, col, value } => {
+                // 契约：先落值、再保存；不移动选中格
+                self.commit_cell(row, col, value);
+                self.save_now();
+            }
+            Action::ClearCell { row, col } => self.commit_cell(row, col, String::new()),
+            Action::Undo => {
+                if let Some(session) = self.session.as_mut() {
+                    session.undo();
+                }
+                // 撤销追加行后行数会变
+                self.refresh_edit_dimensions();
+            }
+            Action::RequestSave => self.save_now(),
+        }
+        sync_edit_view(&self.edit, &mut self.table);
+        let (row, col) = self.edit.selection();
+        self.table.reveal(row, col);
+    }
+
+    /// 把显示坐标的一格写进编辑会话；错误（越界/只读）用中文提示。
+    fn commit_cell(&mut self, row: usize, col: usize, value: String) {
+        if !self.ensure_session() {
+            return;
+        }
+        let doc_row = self.absolute_row(row);
+        let result = match self.session.as_mut() {
+            Some(session) => session.set_cell(doc_row, col, value),
+            None => return,
+        };
+        if let Err(err) = result {
+            self.show_info(err.to_string());
+        }
+    }
+
+    /// 在数据末尾追加一行（REQ-066），并直接进入编辑让用户开始输入。
+    fn append_row(&mut self) {
+        if !self.ensure_session() {
+            return;
+        }
+        let ncols = self.doc.as_ref().map(|doc| doc.col_count()).unwrap_or(0);
+        if ncols == 0 {
+            return;
+        }
+        let result = match self.session.as_mut() {
+            Some(session) => session.append_row(vec![String::new(); ncols]),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_edit_dimensions();
+                let last = self.edit.dimensions().0.saturating_sub(1);
+                let _ = self.edit.select(last, 0);
+                let action = self.edit.on_double_click("");
+                self.apply_edit_action(action);
+                self.repaint_pending = true;
+            }
+            Err(err) => self.show_info(err.to_string()),
+        }
+    }
+
+    /// 首次编辑时才建会话（文本文件会全量快照，不能每个文件都建）。
+    fn ensure_session(&mut self) -> bool {
+        if self.session.is_some() {
+            return true;
+        }
+        if !self.edit_enabled() {
+            self.show_edit_blocked();
+            return false;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        self.session = Some(EditSession::new(doc));
+        true
+    }
+
+    /// 是否可以修改内容：只读（大文件 / xls / ods）与扫描中/失败都不行。
+    fn edit_enabled(&self) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        if doc.read_only() {
+            return false;
+        }
+        !matches!(
+            doc.scan(),
+            ScanState::Scanning { .. } | ScanState::Failed(_)
+        )
+    }
+
+    fn selected_cell_value(&self) -> String {
+        let (row, col) = self.edit.selection();
+        self.cell_display_value(row, col)
+    }
+
+    /// 显示行 → 会话/Doc 的绝对行号（追加行排在 Doc 全部行之后）。
+    fn absolute_row(&self, row: usize) -> usize {
+        let Some(doc) = self.doc.as_ref() else {
+            return row;
+        };
+        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
+        if row < doc_rows {
+            table::doc_row_of(row, self.header_row)
+        } else {
+            // 起点以会话的 appended_start() 为准，不假设计算
+            let start = self
+                .session
+                .as_ref()
+                .map(|session| session.appended_start())
+                .unwrap_or_else(|| doc.row_count());
+            start + (row - doc_rows)
+        }
+    }
+
+    /// 单元格当前显示值：先看未保存的编辑，再回落到追加行 / `Doc`。
+    fn cell_display_value(&self, row: usize, col: usize) -> String {
+        let Some(doc) = self.doc.as_ref() else {
+            return String::new();
+        };
+        let doc_rows = table::display_rows(doc.row_count(), self.header_row);
+        let appended_field = if row < doc_rows {
+            None
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|session| session.appended_rows().get(row - doc_rows))
+                .and_then(|fields| fields.get(col))
+                .cloned()
+        };
+        let abs_row = self.absolute_row(row);
+        if let Some(value) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.edited_cell(abs_row, col))
+        {
+            return value.to_string();
+        }
+        if let Some(value) = appended_field {
+            return value;
+        }
+        doc.page(abs_row, 1)
+            .into_iter()
+            .next()
+            .and_then(|cells| cells.get(col).cloned())
+            .unwrap_or_default()
+    }
+
+    /// 只读时尝试编辑：给出具体中文原因（REQ-065 / REQ-070）。
+    fn show_edit_blocked(&mut self) {
+        let msg = if matches!(self.ext.as_str(), "xls" | "ods") {
+            "该格式暂不支持保存，可以查看或用其他工具转换".to_string()
+        } else if self
+            .doc
+            .as_ref()
+            .map(|doc| doc.read_only())
+            .unwrap_or(false)
+        {
+            "文件较大，已以只读方式打开，不能编辑".to_string()
+        } else {
+            return;
+        };
+        self.show_info(msg);
+    }
+
+    /// 底部提示条追加一条信息（保留已有 warnings，不覆盖）。
+    fn show_info(&mut self, msg: String) {
+        match self.save_notice.as_mut() {
+            Some(notice) => {
+                if notice.info.as_deref() != Some(msg.as_str()) {
+                    notice.info = Some(msg);
+                    self.repaint_pending = true;
+                }
+            }
+            None => {
+                self.save_notice = Some(SaveNotice::from_info(msg));
+                self.repaint_pending = true;
+            }
+        }
+    }
+
+    /// 处理表格本帧的单击 / 双击。点走即提交由 `EditState::select` 负责。
+    fn handle_table_clicks(&mut self) {
+        if let Some((row, col)) = self.table.take_double_click() {
+            if !self.edit_enabled() {
+                self.show_edit_blocked();
+                return;
+            }
+            // 编辑中双击另一格：先把旧格提交（select 返回 Commit），再进入新格
+            let action = self.edit.select(row, col);
+            self.apply_edit_action(action);
+            let current = self.cell_display_value(row, col);
+            let action = self.edit.on_double_click(&current);
+            self.apply_edit_action(action);
+            return;
+        }
+        if let Some((row, col)) = self.table.take_click() {
+            // 同格单击保持编辑态（与 Excel 一致）
+            if self.edit.is_editing() && (row, col) == self.edit.selection() {
+                return;
+            }
+            let action = self.edit.select(row, col);
+            self.apply_edit_action(action);
+        }
+    }
+
+    fn refresh_edit_dimensions(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let rows = table::display_rows(doc.row_count(), self.header_row)
+            + self
+                .session
+                .as_ref()
+                .map(|session| session.appended_rows().len())
+                .unwrap_or(0);
+        let ncols = doc.col_count();
+        self.edit.set_dimensions(rows, ncols);
+        sync_edit_view(&self.edit, &mut self.table);
+    }
+
+    /// 保存成功后刷新数据源：xlsx 必须重开 Doc（remap 不重新解析）。
+    fn after_save_ok(&mut self) {
+        if self
+            .doc
+            .as_ref()
+            .map(|doc| doc.is_workbook())
+            .unwrap_or(false)
+        {
+            self.reload_doc();
+        } else {
+            self.refresh_edit_dimensions();
+        }
+    }
+
+    /// 重开当前文件，保留表头/冻结/列宽/滚动与选中格。
+    fn reload_doc(&mut self) {
+        let Some(path) = self.doc.as_ref().map(|doc| doc.path().to_path_buf()) else {
+            return;
+        };
+        let (sel_row, sel_col) = self.edit.selection();
+        match Doc::open(&path) {
+            Ok(doc) => {
+                let ncols = doc.col_count();
+                let rows = table::display_rows(doc.row_count(), self.header_row);
+                self.doc = Some(doc);
+                self.session = None;
+                self.edit = edit::EditState::new(rows, ncols);
+                if rows > 0 && ncols > 0 {
+                    self.edit
+                        .select(sel_row.min(rows - 1), sel_col.min(ncols - 1));
+                }
+                self.table.ensure_cols(ncols);
+                sync_edit_view(&self.edit, &mut self.table);
+                self.error = None;
+                self.repaint_pending = true;
+            }
+            Err(err) => self.error = Some(err.to_string()),
+        }
+    }
+
+    /// 标题：文件名 + 未保存标记 `*`（REQ-062）。
+    fn title_text(&self) -> String {
+        match self.doc.as_ref() {
+            None => "csv-reader".to_string(),
+            Some(doc) => {
+                let name = doc
+                    .path()
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "未命名".to_string());
+                let dirty = self.session.as_ref().map(|s| s.dirty()).unwrap_or(false);
+                if dirty {
+                    format!("* {name} - csv-reader")
+                } else {
+                    format!("{name} - csv-reader")
+                }
+            }
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = self.title_text();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        let mut append_clicked = false;
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
@@ -182,7 +705,12 @@ impl App {
                                 ui.colored_label(ERR_COLOR, "解析失败（原因见下方）");
                             }
                             _ => {
-                                let rows = table::display_rows(d.row_count(), self.header_row);
+                                let rows = table::display_rows(d.row_count(), self.header_row)
+                                    + self
+                                        .session
+                                        .as_ref()
+                                        .map(|session| session.appended_rows().len())
+                                        .unwrap_or(0);
                                 let rows_text = if self.header_row && d.row_count() > 0 {
                                     format!("{rows} 行数据（+1 行表头）")
                                 } else {
@@ -223,6 +751,13 @@ impl App {
                         self.goto.open();
                     }
                 });
+                ui.separator();
+                if ui
+                    .add_enabled(self.edit_enabled(), egui::Button::new("追加行"))
+                    .clicked()
+                {
+                    append_clicked = true;
+                }
                 if let Some(msg) = &self.config_warn {
                     ui.colored_label(WARN_COLOR, msg);
                 }
@@ -232,6 +767,9 @@ impl App {
                 ui.colored_label(ERR_COLOR, err);
             }
         });
+        if append_clicked {
+            self.append_row();
+        }
         if changed {
             self.persist_prefs();
         }
@@ -303,7 +841,10 @@ impl App {
                     ui.colored_label(ERR_COLOR, error);
                 });
             }
-            ScanUi::Ready => self.draw_table(ui),
+            ScanUi::Ready => {
+                self.draw_table(ui);
+                self.handle_table_clicks();
+            }
         }
 
         if std::mem::take(&mut self.cancel_requested) {
@@ -321,13 +862,21 @@ impl App {
             ui.label("文件没有可显示的内容");
             return;
         }
-        if table::display_rows(row_count, self.header_row) == 0 {
+        let doc_rows = table::display_rows(row_count, self.header_row);
+        let session = self.session.as_ref();
+        let appended = session.map(|s| s.appended_rows()).unwrap_or(&[]);
+        let rows = doc_rows + appended.len();
+        if rows == 0 {
             // 表头仍然要显示，只是没有数据行（REQ-021）
             ui.label("文件只有表头，没有数据行");
         }
-
+        if self.edit.dimensions() != (rows, ncols) {
+            self.edit.set_dimensions(rows, ncols);
+        }
+        sync_edit_view(&self.edit, &mut self.table);
         let titles = self.column_titles();
-        self.table.ui(ui, doc, self.header_row, &titles);
+        self.table
+            .ui(ui, doc, self.header_row, &titles, session, appended);
     }
 
     /// 列标题：表头开启时取第 1 行；关掉时是「列1 / 列2 …」（REQ-023）。
@@ -447,6 +996,89 @@ impl App {
         }
         self.goto.visible = open;
     }
+}
+
+/// 把状态机的选中/缓冲同步到表格绘制层（只同步，不滚动）。
+fn sync_edit_view(state: &edit::EditState, table: &mut TableView) {
+    let (row, col) = state.selection();
+    table.sync_edit_view(
+        (row, col),
+        state.is_editing(),
+        state.buffer().to_string(),
+        state.cursor(),
+    );
+}
+
+/// 只读时也要拦下的「进入编辑 / 改动内容」按键；导航键放行。
+fn is_edit_entry_key(key: edit::Key) -> bool {
+    matches!(
+        key,
+        edit::Key::Char(_) | edit::Key::F2 | edit::Key::Delete | edit::Key::Backspace
+    )
+}
+
+/// 本帧 egui 事件 → 逻辑按键。字符走 `Event::Text`（输入法提交后才来），
+/// 键位只做「窗口事件 → edit::Key」的翻译，不判断业务。
+fn collect_edit_keys(ctx: &egui::Context) -> Vec<edit::Key> {
+    let mut keys = Vec::new();
+    ctx.input(|input| {
+        for event in &input.events {
+            match event {
+                egui::Event::Text(text) => {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            keys.push(edit::Key::Char(ch));
+                        }
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let mapped = match key {
+                        egui::Key::Enter => Some(if modifiers.shift {
+                            edit::Key::ShiftEnter
+                        } else {
+                            edit::Key::Enter
+                        }),
+                        egui::Key::Tab => Some(if modifiers.shift {
+                            edit::Key::ShiftTab
+                        } else {
+                            edit::Key::Tab
+                        }),
+                        egui::Key::Escape => Some(edit::Key::Esc),
+                        egui::Key::F2 => Some(edit::Key::F2),
+                        egui::Key::Backspace => Some(edit::Key::Backspace),
+                        egui::Key::Delete => Some(edit::Key::Delete),
+                        egui::Key::ArrowUp if !modifiers.command => Some(edit::Key::Up),
+                        egui::Key::ArrowDown if !modifiers.command => Some(edit::Key::Down),
+                        egui::Key::ArrowLeft if !modifiers.command => Some(edit::Key::Left),
+                        egui::Key::ArrowRight if !modifiers.command => Some(edit::Key::Right),
+                        egui::Key::Home => Some(if modifiers.command {
+                            edit::Key::CtrlHome
+                        } else {
+                            edit::Key::Home
+                        }),
+                        egui::Key::End => Some(if modifiers.command {
+                            edit::Key::CtrlEnd
+                        } else {
+                            edit::Key::End
+                        }),
+                        egui::Key::Z if modifiers.command => Some(edit::Key::CtrlZ),
+                        egui::Key::S if modifiers.command => Some(edit::Key::CtrlS),
+                        _ => None,
+                    };
+                    if let Some(key) = mapped {
+                        keys.push(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    keys
 }
 
 fn blank_state(ui: &mut egui::Ui) {
@@ -608,6 +1240,220 @@ mod tests {
     }
 
     #[test]
+    fn 编辑提交撤销与保存() {
+        let path = temp_csv("edit", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert_eq!(app.edit.dimensions(), (1, 2));
+        assert_eq!(app.edit.selection(), (0, 0));
+
+        // 直接打字 = 覆盖原值；提交前不算未保存
+        app.feed_key(edit::Key::Char('9'));
+        assert!(app.edit.is_editing());
+        assert_eq!(app.edit.buffer(), "9");
+        assert!(!app.title_text().contains('*'), "提交前不该有 *");
+
+        // Enter 提交并移动（只有一行，夹紧在原格）
+        app.feed_key(edit::Key::Enter);
+        assert_eq!(
+            app.session.as_ref().unwrap().edited_cell(1, 0),
+            Some("9"),
+            "显示行 0 + 表头偏移 1 = 文档行 1"
+        );
+        assert!(app.title_text().contains('*'), "提交后标题应有 *");
+
+        // Ctrl+Z 撤销
+        app.feed_key(edit::Key::CtrlZ);
+        assert!(app.session.as_ref().unwrap().edited_cell(1, 0).is_none());
+        assert!(!app.title_text().contains('*'), "撤销后 * 应消失");
+
+        // 再改一次，Ctrl+S 保存（编辑态先提交再保存）
+        app.feed_key(edit::Key::Char('8'));
+        app.feed_key(edit::Key::CtrlS);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("8,2"), "保存后的文件内容：{text:?}");
+        assert!(!app.title_text().contains('*'), "保存后 * 应消失");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 编辑中点别处提交_同格不退出() {
+        let path = temp_csv("click", "a,b\n1,2\n3,4\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert_eq!(app.edit.dimensions(), (2, 2));
+
+        app.feed_key(edit::Key::Char('7'));
+        assert!(app.edit.is_editing());
+
+        // 同格单击：保持编辑态，不提交
+        app.table.push_click(0, 0);
+        app.handle_table_clicks();
+        assert!(app.edit.is_editing(), "同格单击应留在编辑态");
+        assert!(app.session.is_none(), "同格单击不该提交");
+
+        // 点别格：把 (0,0) 的新值提交，选中移到 (0,1)
+        app.table.push_click(0, 1);
+        app.handle_table_clicks();
+        assert!(!app.edit.is_editing());
+        assert_eq!(app.edit.selection(), (0, 1));
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("7"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn esc丢弃编辑缓冲() {
+        let path = temp_csv("esc", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.feed_key(edit::Key::F2);
+        assert_eq!(app.edit.buffer(), "1", "F2 应保留原值");
+        app.feed_key(edit::Key::Char('x'));
+        assert_eq!(app.edit.buffer(), "1x");
+        app.feed_key(edit::Key::Esc);
+        assert!(!app.edit.is_editing());
+        assert!(
+            app.session
+                .as_ref()
+                .map(|s| s.edited_cell(1, 0).is_none())
+                .unwrap_or(true),
+            "Esc 不应产生任何提交"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 只读文件不能编辑但能导航() {
+        // 200_001 行 → 触发只读阈值（REQ-065）
+        let mut body = String::new();
+        for _ in 0..=200_000 {
+            body.push_str("x\n");
+        }
+        let path = temp_csv("readonly", &body);
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = false;
+        assert!(app.doc.as_ref().unwrap().read_only());
+        app.refresh_edit_dimensions();
+
+        app.feed_key(edit::Key::Char('z'));
+        assert!(!app.edit.is_editing(), "只读文件不应进入编辑");
+        assert!(app.session.is_none(), "只读文件不应建编辑会话");
+        let info = app
+            .save_notice
+            .as_ref()
+            .and_then(|n| n.info.as_deref())
+            .unwrap_or("");
+        assert!(
+            info.contains("只读") || info.contains("不能编辑"),
+            "应给只读中文原因：{info}"
+        );
+
+        // 导航（非编辑）仍然可用
+        app.feed_key(edit::Key::Down);
+        assert_eq!(app.edit.selection(), (1, 0));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 编辑缓冲画在单元格里() {
+        let path = temp_csv("render-edit", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.feed_key(edit::Key::F2);
+        app.feed_key(edit::Key::Char('Z'));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t == "1Z"),
+            "编辑缓冲应画在格子里：{texts:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 追加行可见可编辑可撤销() {
+        let path = temp_csv("append", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        assert_eq!(app.edit.dimensions(), (1, 2));
+
+        app.append_row();
+        assert_eq!(app.session.as_ref().unwrap().appended_rows().len(), 1);
+        assert_eq!(app.edit.dimensions(), (2, 2), "追加后应多一行");
+        assert!(app.edit.is_editing(), "追加后应直接进入编辑");
+
+        app.feed_key(edit::Key::Char('p'));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t == "p"),
+            "追加行里输入的内容应画出来：{texts:?}"
+        );
+
+        app.feed_key(edit::Key::Tab); // 提交 p，右移
+        app.feed_key(edit::Key::Char('q'));
+        app.feed_key(edit::Key::Enter); // 提交 q
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(2, 0), Some("p"));
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(2, 1), Some("q"));
+
+        // 撤销顺序：q、p、追加行
+        app.feed_key(edit::Key::CtrlZ);
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(
+            app.session.as_ref().unwrap().appended_rows().len(),
+            1,
+            "撤销编辑不应撤掉追加行"
+        );
+        app.feed_key(edit::Key::CtrlZ);
+        assert_eq!(app.session.as_ref().unwrap().appended_rows().len(), 0);
+        assert_eq!(app.edit.dimensions(), (1, 2), "撤销追加后行数应恢复");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 追加行保存后落盘() {
+        let path = temp_csv("append-save", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.append_row();
+        app.feed_key(edit::Key::Char('p'));
+        app.feed_key(edit::Key::Tab);
+        app.feed_key(edit::Key::Char('q'));
+        app.feed_key(edit::Key::Enter);
+        app.feed_key(edit::Key::CtrlS);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("p,q"), "追加行应落盘：{text:?}");
+        assert_eq!(
+            app.session.as_ref().unwrap().appended_rows().len(),
+            0,
+            "保存后追加缓冲应清空"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn 只有表头也显示表头() {
         let path = temp_csv("header-only", "a,b,c\n");
         let mut app = App::default();
@@ -626,6 +1472,118 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("没有数据行")),
             "应提示无数据行：{texts:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 保存警告逐条显示且失败也常驻() {
+        // 两条 warning 必须都出现在画面上（不许只打日志/只显示第一条）
+        let mut app = App::default();
+        app.save_notice = Some(SaveNotice::from_report(SaveReport {
+            target: PathBuf::from("/tmp/a.xlsx"),
+            backup: None,
+            rows_written: 3,
+            warnings: vec![
+                "C1 原本是日期，输入的「明天」无法识别，已按文本保存".into(),
+                "D2 的前导零已保留为文本".into(),
+            ],
+        }));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("明天")),
+            "第一条 warning 未显示：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("前导零")),
+            "第二条 warning 未显示：{texts:?}"
+        );
+
+        // 保存失败：中文原因 + 改动仍保留的提示都要显示
+        let mut app = App::default();
+        app.save_notice = Some(SaveNotice::from_error(WriteError::Permission(
+            "文件正被 Excel 占用，请关闭后重试".into(),
+        )));
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts.iter().any(|t| t.contains("被 Excel 占用")),
+            "保存失败原因未显示：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("仍保留")),
+            "失败时应提示改动仍在：{texts:?}"
+        );
+    }
+
+    fn make_date_xlsx(path: &std::path::Path) {
+        use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "007").unwrap();
+        ws.write_string(0, 1, "北京").unwrap();
+        let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+        ws.write_datetime_with_format(
+            0,
+            2,
+            ExcelDateTime::from_ymd(2026, 1, 8).unwrap(),
+            &date_fmt,
+        )
+        .unwrap();
+        wb.save(path).unwrap();
+    }
+
+    #[test]
+    fn 日期降级警告经过保存流程后显示在界面() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("csv-reader-f3-save-{}.xlsx", std::process::id()));
+        make_date_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        // 模拟「编辑 C1 为无法识别的日期文本」——这正是将来 edit 接线要做的事
+        app.session = Some(EditSession::new(app.doc.as_ref().unwrap()));
+        app.session
+            .as_mut()
+            .unwrap()
+            .set_cell(0, 2, "明天".into())
+            .unwrap();
+
+        app.save_now();
+        let notice = app.save_notice.as_ref().expect("保存应产生报告");
+        assert!(notice.error.is_none(), "保存应成功：{:?}", notice.error);
+        assert_eq!(notice.warnings.len(), 1, "日期降级必须给 warning");
+        assert!(
+            notice.warnings[0].contains("日期"),
+            "{}",
+            notice.warnings[0]
+        );
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("日期") && t.contains("无法识别")),
+            "界面应逐条显示保存 warning：{texts:?}"
+        );
+
+        // xlsx 保存后必须重开 Doc：remap 不重解析，否则「文件已改、界面没变」
+        assert!(app.session.is_none(), "xlsx 保存后应丢弃旧会话");
+        wait_scan_done(&app);
+        let row = app
+            .doc
+            .as_ref()
+            .unwrap()
+            .page(0, 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            row.get(2).map(String::as_str),
+            Some("明天"),
+            "重开后界面数据必须是刚保存的新值"
         );
 
         let _ = std::fs::remove_file(&path);

@@ -1,0 +1,18 @@
+# 本文件故意不含任何构建配置：在当前机器上 `cargo build --release --target
+# x86_64-pc-windows-gnu` 开箱即用，不需要 .cargo 配置。
+#
+# 为什么不写 linker / rustflags（2026-12-08 实测，strace 证据在 DECISIONS D2）：
+#   - 默认链接器是宿主机的 mingw-w64 gcc（/usr/bin/x86_64-w64-mingw32-gcc），
+#     rustc 实际执行的就是它；mingw-w64 必须装在开发机上。
+#   - 不要试图用 rust-lld 替代 mingw，会失败且缺的是 import lib，不是 CRT：
+#       lld: error: unable to find library -lkernel32
+#       lld: error: unable to find library -lmsvcrt / -lmingwex / -lmingw32
+#       lld: error: unable to find library -luser32 / -ldbghelp
+#     Rust 自带的 self-contained 目录里只有 crt2.o / dllcrt2.o，不含这些 import lib，
+#     所以「不装 mingw、纯 rust-lld」这条路不成立（别再试一遍）。
+#   - 因此这里不硬编码 linker；换机器/CI 时先确认
+#       command -v x86_64-w64-mingw32-gcc
+#     有输出（scripts/build-win.sh 会在缺失时中文报错并退出非零）。
+#
+# 将来确实需要改链接行为（比如引入 winres 嵌图标）时，再往这里加
+# [target.x86_64-pc-windows-gnu] 段。

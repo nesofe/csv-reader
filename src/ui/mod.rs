@@ -137,13 +137,16 @@ impl App {
             .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
             && self.doc.is_some()
             && !self.is_scanning()
+            && !self.is_scan_failed()
         {
             self.goto.open();
         }
 
         self.toolbar(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
-        if self.goto.visible {
+        // 失败/扫描中不弹跳转框：按钮与 Ctrl+G 都已拦住，这里再兜一层，
+        // 保证「每条通路都挡住」，不会出现窗口残留。
+        if self.goto.visible && !self.is_scan_failed() && !self.is_scanning() {
             self.goto_window(ui);
         }
     }
@@ -484,6 +487,38 @@ mod tests {
         texts.iter().any(|t| t == s)
     }
 
+    /// 发一个按键事件跑一帧（测 Ctrl+G 这类快捷键 gate）。
+    fn frame_with_key(app: &mut App, key: egui::Key, modifiers: egui::Modifiers) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 720.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.drop_without_applying_deltas();
+    }
+
+    /// 等后台解析结束。UI 不用 wait_ready（那是 CLI 的阻塞接口），
+    /// 只轮询 scan()，测试也按 UI 的真实路径来。
+    fn wait_scan_done(app: &App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(app.doc.as_ref().unwrap().scan(), ScanState::Scanning { .. }) {
+            assert!(std::time::Instant::now() < deadline, "后台解析超时");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn temp_csv(tag: &str, body: &str) -> std::path::PathBuf {
         let mut path = std::env::temp_dir();
         path.push(format!("csv-reader-f3-{}-{}.csv", tag, std::process::id()));
@@ -531,17 +566,7 @@ mod tests {
         app.load(path.to_string_lossy().into_owned());
         assert!(app.doc.is_some(), "open 应该成功返回");
 
-        // 等后台线程结束。UI 不用 wait_ready（那是 CLI 的阻塞接口），
-        // 只轮询 scan()，这里也按 UI 的真实路径来测。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let state = app.doc.as_ref().unwrap().scan();
-            if !matches!(state, ScanState::Scanning { .. }) {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "后台解析超时");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        wait_scan_done(&app);
         assert!(
             matches!(app.doc.as_ref().unwrap().scan(), ScanState::Failed(_)),
             "失败必须是 ScanState::Failed，不能退化成空表"
@@ -551,6 +576,12 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("无法解析")),
             "界面应显示解析失败：{texts:?}"
+        );
+        // 必须显示 core 的 e.to_string()，不能只显示一个静态 wrapper：
+        // 把 error 换成英文/空串时这条会失败
+        assert!(
+            texts.iter().any(|t| t.contains("损坏")),
+            "界面应显示 core 的损坏原因：{texts:?}"
         );
         // 「没有表格」比「显示错误」更硬：防止既显示错误又渲染一张空表
         assert!(!has(&texts, "#"), "失败时不应画表头：{texts:?}");
@@ -598,6 +629,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 失败态_ctrl_g_不弹跳转框() {
+        // 正常文件：Ctrl+G 应打开跳转框
+        let path = temp_csv("ctrl-g", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        frame_with_key(&mut app, egui::Key::G, egui::Modifiers::COMMAND);
+        assert!(app.goto.visible, "正常文件 Ctrl+G 应打开跳转框");
+
+        // 坏文件：失败态下 Ctrl+G 不应弹出（review 发现 gate 漏了 is_scan_failed）
+        let bad = std::env::temp_dir().join(format!(
+            "csv-reader-f3-bad-ctrlg-{}.xlsx",
+            std::process::id()
+        ));
+        std::fs::write(&bad, b"PK\x03\x04garbage garbage!!PK\x05\x06").unwrap();
+        let mut app2 = App::default();
+        app2.load(bad.to_string_lossy().into_owned());
+        wait_scan_done(&app2);
+        assert!(matches!(
+            app2.doc.as_ref().unwrap().scan(),
+            ScanState::Failed(_)
+        ));
+        frame_with_key(&mut app2, egui::Key::G, egui::Modifiers::COMMAND);
+        assert!(!app2.goto.visible, "失败态 Ctrl+G 不应弹出跳转框");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bad);
     }
 
     #[test]

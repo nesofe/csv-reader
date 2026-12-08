@@ -604,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn 表头关掉后列名回退到列N() {
+    fn 表头关掉后列名回退为列号() {
         let titles = column_titles(None, 3);
         assert_eq!(titles, vec!["列1", "列2", "列3"]);
 

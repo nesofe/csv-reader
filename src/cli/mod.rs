@@ -4,20 +4,16 @@
 //! 退出码按 REQ-091：0 成功 / 1 用法 / 2 不可读 / 3 格式或损坏 /
 //! 4 数据校验 / 5 写盘 / 6 内部。
 //!
-//! ## 接线清单（core F1/F2 已接；等 write F5/F6 合进 main 后做剩下两项）
+//! ## 接线状态（core F1/F2 与 write F5/F6 已全部接完）
 //!
-//! 已完成（core a4baba6）：
 //! - `open_doc()` 统一 `Doc::open` 后 `wait_ready()?`；坏 xlsx 原样上抛 →
 //!   `CliError::Open` → exit 3，绝不打印「0 行」的假成功。
 //! - `sheets()` 直接用 core OnceLock 的真实名（无需 `sync_sheets()`）；
 //!   `inspect --sheet` 走 `select_sheet(i)`；`--encoding` 走 `set_encoding_name()`。
-//!
-//! 待接（write F5/F6）：
-//! 4. 写回：`set` / `append` 校验通过后接 `write::EditSession` 落盘；删掉命令
-//!    末尾「写回能力尚未由 core 提供」的 6 兜底。写失败必须走 `WriteError` → 5
-//!    （AC-59a：写盘失败 = 5；留着 6 会和验收冲突）。
-//! 5. `selftest`：备份、写回往返改成真跑（临时文件→写回→回读校验），删掉现在
-//!    硬编码的 `fail(...)`。
+//! - `set` / `append`：`EditSession::new` 取快照 → `unmap` → `save(None)` →
+//!   `remap`；`WriteError` 映射 BadAddress→4 / NotSupported→3 /
+//!   Permission|WriteFailed→5 / Internal→6；`SaveReport.warnings` 一律打到 stderr。
+//! - `selftest`：编码识别、解析、备份、写回往返（含 GBK 中文）全部真跑。
 
 mod address;
 mod bench;
@@ -28,6 +24,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::core::{CoreError, Doc, OpenError};
+use crate::write::WriteError;
 
 pub const USAGE: &str = "\
 csv-reader · Windows 表格阅读器
@@ -63,7 +60,8 @@ csv-reader · Windows 表格阅读器
 退出码：
   0 成功 / 1 用法或参数错 / 2 文件不存在或不可读 / 3 格式不支持或损坏
   4 数据校验失败（如单元格地址越界） / 5 写盘失败 / 6 内部异常
-说明：所有命令只走标准输出与标准错误，不弹窗、不需要显示器。
+说明：set/append 落盘前自动生成 .bak-时间戳备份；降级警告（如日期无法识别）
+      输出到 stderr。所有命令不弹窗、不需要显示器。
 ";
 
 /// CLI 自己的错误分类；退出码映射见 `code()`。
@@ -121,6 +119,17 @@ impl From<CoreError> for CliError {
             CoreError::BadAddress(m) => CliError::Validation(m),
             CoreError::Unsupported(m) => CliError::Open(OpenError::Unsupported(m)),
             CoreError::Internal(m) => CliError::Internal(m),
+        }
+    }
+}
+
+impl From<WriteError> for CliError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::BadAddress(m) => CliError::Validation(m),
+            WriteError::NotSupported(m) => CliError::Open(OpenError::Unsupported(m)),
+            WriteError::Permission(m) | WriteError::WriteFailed(m) => CliError::Write(m),
+            WriteError::Internal(m) => CliError::Internal(m),
         }
     }
 }
@@ -237,5 +246,46 @@ pub fn run(args: &[String]) -> i32 {
             }
             e.code()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::WriteError;
+
+    #[test]
+    fn open_error_exit_codes() {
+        assert_eq!(CliError::from(OpenError::NotFound("x".into())).code(), 2);
+        assert_eq!(
+            CliError::from(OpenError::PermissionDenied("x".into())).code(),
+            2
+        );
+        assert_eq!(CliError::from(OpenError::Unsupported("x".into())).code(), 3);
+        assert_eq!(CliError::from(OpenError::Corrupt("x".into())).code(), 3);
+        assert_eq!(CliError::from(OpenError::Internal("x".into())).code(), 6);
+    }
+
+    #[test]
+    fn core_error_exit_codes() {
+        assert_eq!(CliError::from(CoreError::BadAddress("x".into())).code(), 4);
+        assert_eq!(CliError::from(CoreError::Unsupported("x".into())).code(), 3);
+        assert_eq!(CliError::from(CoreError::Internal("x".into())).code(), 6);
+    }
+
+    #[test]
+    fn write_error_exit_codes() {
+        // AC-59a 的关键映射：写盘失败必须是 5，格式不支持 3。
+        assert_eq!(CliError::from(WriteError::BadAddress("x".into())).code(), 4);
+        assert_eq!(
+            CliError::from(WriteError::NotSupported("x".into())).code(),
+            3
+        );
+        assert_eq!(CliError::from(WriteError::Permission("x".into())).code(), 5);
+        assert_eq!(
+            CliError::from(WriteError::WriteFailed("x".into())).code(),
+            5
+        );
+        assert_eq!(CliError::from(WriteError::Internal("x".into())).code(), 6);
     }
 }

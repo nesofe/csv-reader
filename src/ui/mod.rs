@@ -1400,6 +1400,8 @@ impl App {
                     self.filters.clear_all();
                     self.rebuild_view();
                     self.refresh_edit_dimensions();
+                    // 清筛选不能静默：否则用户的筛选条件会莫名其妙消失
+                    self.show_info("已清除筛选，以显示搜索命中".to_string());
                 }
             }
         }
@@ -2876,6 +2878,67 @@ mod tests {
         app.jump_search();
         assert!(!app.filters.is_active(), "命中被筛掉时必须清筛选");
         assert_eq!(app.edit.selection(), (1, 0), "清筛选后上海在显示行 1");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 仅当前列搜索命中只落在该列_ac21() {
+        let path = temp_csv("search-scope", "a,b\n北京,x\n北京,北京\nx,北京\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        app.open_search();
+        app.search.set_query("北京");
+        app.search_current_col = false;
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 4, "全表 4 处命中");
+
+        // 选中第 0 列，开「仅当前列」
+        app.edit.select(0, 0);
+        app.search_current_col = true;
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 2, "第 0 列 2 处");
+        assert!(
+            app.search.hits().iter().all(|(_, col)| *col == 0),
+            "命中必须全在第 0 列：{:?}",
+            app.search.hits()
+        );
+
+        // 换到第 1 列：作用域变化后应重扫
+        app.edit.select(0, 1);
+        scan_search_to_end(&mut app);
+        assert_eq!(app.search.count(), 2, "第 1 列 2 处");
+        assert!(
+            app.search.hits().iter().all(|(_, col)| *col == 1),
+            "命中必须全在第 1 列：{:?}",
+            app.search.hits()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 数值列排序_ac23() {
+        let path = temp_csv("sort-num", "v\n9\n10\n100\nabc\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        // 升序：9, 10, 100, abc（数值优先、按数值大小）
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        let values: Vec<String> = (0..4).map(|row| app.cell_display_value(row, 0)).collect();
+        assert_eq!(values, vec!["9", "10", "100", "abc"]);
+
+        // 降序：abc, 100, 10, 9
+        app.table.push_header_click(0);
+        app.handle_table_clicks();
+        let values: Vec<String> = (0..4).map(|row| app.cell_display_value(row, 0)).collect();
+        assert_eq!(values, vec!["abc", "100", "10", "9"]);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -1370,12 +1370,40 @@ impl App {
         self.filter_dialog = Some(dialog);
     }
 
-    /// 打开「打开文件」路径弹窗（先提交正在编辑的单元格）。
+    /// 点「打开文件」：**先提交正在编辑的单元格**，再走平台分支。
+    ///
+    /// 合并说明：这里同时保留了两条修复——
+    /// - 来自 PR #3：`commit_editing_text()` 必须在**任何**打开路径之前调用，
+    ///   否则用户正在编辑的内容会随着文件切换被丢弃；
+    /// - 来自 PR #4：Windows 用系统原生文件浏览器，其它平台回退到零依赖路径输入框。
     fn open_open_dialog(&mut self) {
+        // PR #3：打开任何文件前先把编辑缓冲落进会话，避免丢改动。
         self.commit_editing_text();
-        self.open_dialog = Some(String::new());
-        self.open_focus = true;
-        self.open_error = None;
+
+        #[cfg(windows)]
+        {
+            // rfd 的 pick_file 是阻塞调用：Windows 上原生对话框自带消息循环，
+            // 直接调用可接受（本次开发机无法目视验证拖动窗口的表现）。
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("表格文件", &["csv", "tsv", "txt", "xlsx", "xls", "ods"])
+                .pick_file()
+            {
+                if let Err(message) = self.open_path(&path.to_string_lossy()) {
+                    // 打开失败：self.error 已由 load 写好（现有错误提示）；
+                    // 同时把路径框打开，方便用户改路径。
+                    self.open_dialog = Some(path.display().to_string());
+                    self.open_focus = true;
+                    self.open_error = Some(message);
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
     }
 
     /// 「打开文件」路径弹窗（零依赖，替代系统文件对话框）。
@@ -3524,6 +3552,16 @@ mod tests {
             .unwrap_or(true));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn 非windows打开文件回退到路径弹窗() {
+        let mut app = App::default();
+        app.open_open_dialog();
+        assert!(app.open_dialog.is_some(), "非 Windows 应回退到路径输入框");
+        assert!(app.open_focus);
+        assert!(app.open_error.is_none());
     }
 
     #[test]

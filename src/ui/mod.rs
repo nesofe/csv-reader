@@ -58,6 +58,8 @@ pub struct App {
     session: Option<EditSession>,
     /// 最近一次保存的结果/错误；warnings 必须逐条展示（REQ-067）。
     save_notice: Option<SaveNotice>,
+    /// Ctrl+C 复制结果的浮层；None = 不显示
+    copy_toast: Option<CopyToast>,
     /// 下一帧请求一次重绘（面板首帧按内容定高，需要第二帧才稳定）。
     repaint_pending: bool,
     /// 编辑/选中状态机（键位由它决定）。
@@ -149,6 +151,13 @@ enum CloseChoice {
 }
 
 /// 保存结果提示。`warnings` 非空时逐条显示，不允许只打日志。
+/// 复制结果的短暂提示（底部浮层，约 1 秒，不改变布局高度）。
+struct CopyToast {
+    text: String,
+    error: bool,
+    until: f64,
+}
+
 struct SaveNotice {
     target: PathBuf,
     backup: Option<PathBuf>,
@@ -248,6 +257,7 @@ impl Default for App {
             cancel_requested: false,
             session: None,
             save_notice: None,
+            copy_toast: None,
             repaint_pending: false,
             edit: edit::EditState::new(0, 0),
             last_title: String::new(),
@@ -302,6 +312,7 @@ impl App {
                 self.cancel_requested = false;
                 self.session = None;
                 self.save_notice = None;
+                self.copy_toast = None;
                 self.edit = edit::EditState::new(0, 0);
                 self.last_title.clear();
                 self.save_as = None;
@@ -377,6 +388,7 @@ impl App {
         self.save_as_window(ui);
         self.filter_window(ui);
         self.open_window(ui);
+        self.copy_toast_bar(ui);
         self.update_title(ui.ctx());
         if std::mem::take(&mut self.repaint_pending) {
             ui.ctx().request_repaint();
@@ -807,6 +819,12 @@ impl App {
             return;
         }
 
+        // 导航态 Ctrl+C：复制当前选中格（编辑态的复制已交给上面的 TextEdit）
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C)) {
+            self.copy_selected_cell(ctx);
+            return;
+        }
+
         for key in collect_edit_keys(ctx) {
             self.feed_key(key);
         }
@@ -1077,6 +1095,37 @@ impl App {
     }
 
     /// 显示行 → Doc 原始行号（数据行）。落在追加行返回 None。
+    /// 复制用的文本：显示坐标 → 显示值（含筛选/排序映射、未保存编辑、追加行）。
+    fn copy_text_for(&self, display_row: usize, col: usize) -> Option<String> {
+        let doc = self.doc.as_ref()?;
+        if col >= doc.col_count() || display_row >= self.display_row_count() {
+            return None;
+        }
+        Some(self.cell_display_value(display_row, col))
+    }
+
+    /// 复制当前选中格，并在底部给一次性提示（成功/失败都不静默）。
+    fn copy_selected_cell(&mut self, ctx: &egui::Context) {
+        let (row, col) = self.edit.selection();
+        let Some(text) = self.copy_text_for(row, col) else {
+            return;
+        };
+        let copied = copy_to_clipboard(&text);
+        let (message, error) = if copied {
+            ("已复制", false)
+        } else if cfg!(windows) {
+            ("复制失败（剪贴板不可用）", true)
+        } else {
+            ("当前平台不支持复制", true)
+        };
+        self.copy_toast = Some(CopyToast {
+            text: message.to_string(),
+            error,
+            until: ctx.input(|i| i.time) + 1.0,
+        });
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+
     fn doc_row_at_view(&self, display_row: usize) -> Option<usize> {
         match &self.view {
             Some(view) if view.active => view.doc_rows.get(display_row).copied(),
@@ -1364,6 +1413,46 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 底部复制提示：浮层，不参与布局（避免出现/消失时挤动表格）。
+    fn copy_toast_bar(&mut self, ui: &mut egui::Ui) {
+        let Some((text, error, until)) = self
+            .copy_toast
+            .as_ref()
+            .map(|toast| (toast.text.clone(), toast.error, toast.until))
+        else {
+            return;
+        };
+        let now = ui.ctx().input(|i| i.time);
+        if now >= until {
+            self.copy_toast = None;
+            return;
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
+
+        // 直接在屏幕底部画浮层：不参与布局（不挤动表格），也避免 Area 的层级开销
+        let color = if error {
+            ERR_COLOR
+        } else {
+            ui.visuals().text_color()
+        };
+        let galley = ui.painter().layout_no_wrap(
+            text,
+            egui::FontId::proportional(14.0),
+            color,
+        );
+        let padding = egui::vec2(14.0, 6.0);
+        let size = galley.size() + padding * 2.0;
+        let screen = ui.ctx().viewport_rect();
+        let rect = egui::Rect::from_center_size(
+            egui::pos2(screen.center().x, screen.bottom() - 36.0),
+            size,
+        );
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(6), ui.visuals().extreme_bg_color);
+        painter.galley(rect.min + padding, galley, color);
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -2519,6 +2608,22 @@ fn cmp_label(cmp: Cmp) -> &'static str {
         Cmp::Le => "小于等于",
         Cmp::Gt => "大于",
         Cmp::Ge => "大于等于",
+    }
+}
+
+/// 把文本写进系统剪贴板；非 Windows 或失败返回 false（UI 负责提示）。
+fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use clipboard_win::{formats, Clipboard, Setter};
+        Clipboard::new()
+            .and_then(|_| formats::Unicode.write_clipboard(&text))
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
     }
 }
 
@@ -3721,6 +3826,152 @@ mod tests {
             .filter(|t| ["date", "banana", "apple"].contains(t))
             .collect();
         assert_eq!(order, vec!["date", "banana", "apple"], "{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 复制值_普通格日期与追加行() {
+        let path = temp_csv("copy-cell", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        assert_eq!(app.copy_text_for(0, 0).as_deref(), Some("1"));
+        assert_eq!(app.copy_text_for(0, 1).as_deref(), Some("2"));
+        assert_eq!(app.copy_text_for(9, 0), None, "越界不复制");
+
+        // 追加行 + 编辑覆盖：走 session.edited_cell
+        app.append_row();
+        app.feed_key(edit::Key::Char('R'));
+        app.feed_key(edit::Key::Enter);
+        let last = app.display_row_count() - 1;
+        assert_eq!(app.copy_text_for(last, 0).as_deref(), Some("R"));
+
+        // 追加行字段（未经编辑）：走 session.appended_rows
+        app.session
+            .as_mut()
+            .unwrap()
+            .append_row(vec!["P".to_string()])
+            .unwrap();
+        app.rebuild_appended_view();
+        app.refresh_edit_dimensions();
+        let last = app.display_row_count() - 1;
+        assert_eq!(app.copy_text_for(last, 0).as_deref(), Some("P"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 复制值_日期显示值() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-copy-date-{}.xlsx",
+            std::process::id()
+        ));
+        make_date_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = false;
+        wait_scan_done(&app);
+        app.refresh_edit_dimensions();
+        assert_eq!(
+            app.copy_text_for(0, 2).as_deref(),
+            Some("2026-01-08"),
+            "复制显示值而不是 46030"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 复制值_筛选排序映射到Doc原始行() {
+        let mut text = String::from("v\n");
+        for i in 1..=900 {
+            let value = match i {
+                1 => "hit-a".to_string(),
+                2 => "hit-b".to_string(),
+                900 => "hit-c".to_string(),
+                _ => format!("row{i}"),
+            };
+            text.push_str(&value);
+            text.push('\n');
+        }
+        let path = temp_csv("copy-filter-sort", &text);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        app.filters.set(0, Filter::Contains("hit".to_string()));
+        app.rebuild_view();
+        app.sort = Some(Sort::new(0)); // 升序
+        app.rebuild_view();
+        app.refresh_edit_dimensions();
+
+        assert_eq!(app.display_row_count(), 3, "筛选后 3 个命中");
+        assert_eq!(app.copy_text_for(0, 0).as_deref(), Some("hit-a"));
+        assert_eq!(app.copy_text_for(1, 0).as_deref(), Some("hit-b"));
+        assert_eq!(
+            app.copy_text_for(2, 0).as_deref(),
+            Some("hit-c"),
+            "显示第 3 行应对应 Doc 第 900 行，不能错行"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn ctrl_c导航态提示平台不支持() {
+        let path = temp_csv("copy-ctrl-c", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.edit.select(0, 0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let texts = run_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        let toast = app.copy_toast.as_ref().expect("复制应有提示");
+        assert!(toast.error);
+        assert_eq!(toast.text, "当前平台不支持复制");
+        assert!(app.session.is_none(), "复制不应创建编辑会话");
+        assert!(!app.edit.is_editing());
+        assert!(
+            texts.iter().any(|t| t.contains("当前平台不支持复制")),
+            "{texts:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ctrl_c编辑态不抢() {
+        let path = temp_csv("copy-editing", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::F2);
+        assert!(app.edit.is_editing());
+
+        frame_with_key(&mut app, egui::Key::C, egui::Modifiers::COMMAND);
+        assert!(app.copy_toast.is_none(), "编辑态复制应交给 TextEdit");
+        assert!(app.edit.is_editing());
 
         let _ = std::fs::remove_file(&path);
     }

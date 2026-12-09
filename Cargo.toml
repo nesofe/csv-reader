@@ -26,11 +26,12 @@ encoding_rs = "0.8"
 calamine = "0.40"
 rust_xlsxwriter = "0.105"
 
-# 原生文件对话框：只在 Windows 目标下引入。
-# rfd 在 Linux 上默认走 gtk3 后端，会要求系统装 GTK 开发库（本机没有），
-# 挂到 cfg(windows) 下 Linux 构建完全不编译它。
+# 原生文件对话框 + 剪贴板：只在 Windows 目标下引入。
+# rfd 在 Linux 上默认走 gtk3 后端，会要求系统装 GTK 开发库（本机没有）；
+# clipboard-win 是纯 Win32 调用。挂到 cfg(windows) 下 Linux 构建完全不编译它们。
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }
+clipboard-win = "5"
 
 [profile.release]
 opt-level = 3

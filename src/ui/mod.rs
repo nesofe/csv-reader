@@ -348,6 +348,7 @@ impl App {
         self.advance_search(ui.ctx());
 
         self.toolbar(ui);
+        self.reload_error_banner(ui);
         self.search_bar(ui);
         self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
@@ -1817,8 +1818,12 @@ impl App {
                 }
             });
 
-            if let Some(err) = &self.error {
-                ui.colored_label(ERR_COLOR, err);
+            // 打开阶段失败（doc 还没建立）仍用这一行兜底；已打开文件的
+            // 重开失败由 reload_error_banner 显示，避免同一条错误出现两遍。
+            if self.doc.is_none() {
+                if let Some(err) = &self.error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
             }
         });
         if open_clicked {
@@ -1844,6 +1849,26 @@ impl App {
             self.rebuild_view();
             self.refresh_edit_dimensions();
         }
+    }
+
+    /// 重开失败提示条：保存后重开 / 另存为后切换失败时，doc 仍是旧值，
+    /// 表格照常可画，错误只写在 `self.error` 里。此时改动**已经写入文件**，
+    /// 底部的「已保存」也是真的；提示条要说清「看到的是旧视图，不是没存上」。
+    fn reload_error_banner(&mut self, ui: &mut egui::Ui) {
+        if self.doc.is_none() {
+            return;
+        }
+        let Some(err) = self.error.as_ref() else {
+            return;
+        };
+        egui::Panel::top("reload_error_banner").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ERR_COLOR, "保存已写入文件，但重新打开失败：");
+                ui.label(format!(
+                    "{err}。当前表格显示的是上次成功载入的内容（可能不是刚保存的文件）；请重新打开文件查看最新内容后再继续编辑。"
+                ));
+            });
+        });
     }
 
     fn persist_prefs(&mut self) {
@@ -3672,6 +3697,55 @@ mod tests {
         let (_, texts) = frame(&mut app, egui::vec2(700.0, 400.0));
         assert!(has(&texts, "gamma"), "目标列应进入可视区：{texts:?}");
         assert!(!has(&texts, "alpha"), "第一列应被横向滚走：{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 保存后重开失败要同时显示已保存与旧视图提示() {
+        // 旧视图里放一个可断言的单元格，证明重开失败后表格没有被清空/替换。
+        let path = temp_csv("reload-fail", "a,b\n旧数据,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        assert!(app.doc.is_some());
+        wait_scan_done(&app);
+
+        // 模拟 save 成功后的现场：底部已经有一条「已保存」报告，
+        // 紧接着 reload_path 失败（xlsx 保存后重开 / 另存为后切换）。
+        app.save_notice = Some(SaveNotice::from_report(SaveReport {
+            target: path.clone(),
+            backup: None,
+            rows_written: 1,
+            warnings: Vec::new(),
+        }));
+        app.reload_path(PathBuf::from("/definitely/not/here.csv"));
+        assert!(app.doc.is_some(), "重开失败时旧 doc 仍在（要兜底的场景）");
+        assert!(app.error.is_some());
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        // 旧数据仍然画着，且「已保存」没有被横幅顶掉：两者必须同时可见。
+        assert!(
+            texts.iter().any(|t| t.contains("旧数据")),
+            "重开失败后仍应显示旧表格：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("已保存")),
+            "保存成功的提示不能被错误横幅顶掉：{texts:?}"
+        );
+        // 文案必须与事实一致：改动已落盘，只是视图没更新。
+        let banner_count = texts
+            .iter()
+            .filter(|t| t.contains("保存已写入文件，但重新打开失败"))
+            .count();
+        assert_eq!(banner_count, 1, "错误横幅只应出现一次：{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("上次成功载入的内容")),
+            "必须说明当前显示的是旧视图：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("可能尚未生效")),
+            "改动已经写入文件，不能再写「可能尚未生效」：{texts:?}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

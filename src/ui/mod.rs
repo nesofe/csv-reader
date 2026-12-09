@@ -95,6 +95,10 @@ pub struct App {
     edit_text: String,
     /// 进入编辑后请求一次焦点
     edit_focus: bool,
+    /// 保存前记下的 active sheet；unmap 会把它清零，重开后要恢复
+    reload_sheet: Option<usize>,
+    /// xlsx 重开是后台解析，sheet 名要等就绪；先记下目标 sheet，就绪后恢复
+    pending_sheet: Option<usize>,
     /// 撤销栈的 UI 映射：Some(显示格) = 改单元格，None = 追加行。
     /// 只用于「Ctrl+Z 后把光标带回被撤销的格」。
     undo_cells: Vec<Option<(usize, usize)>>,
@@ -265,6 +269,8 @@ impl Default for App {
             filter_focus: false,
             edit_text: String::new(),
             edit_focus: false,
+            reload_sheet: None,
+            pending_sheet: None,
             undo_cells: Vec::new(),
             open_dialog: None,
             open_focus: false,
@@ -314,6 +320,8 @@ impl App {
                 self.edit_text.clear();
                 self.edit_focus = false;
                 self.undo_cells.clear();
+                self.reload_sheet = None;
+                self.pending_sheet = None;
                 self.doc = Some(d);
                 self.rebuild_view();
             }
@@ -325,6 +333,7 @@ impl App {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.apply_pending_sheet();
         if ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
@@ -354,6 +363,7 @@ impl App {
         self.advance_search(ui.ctx());
 
         self.toolbar(ui);
+        self.sheet_tabs(ui);
         self.reload_error_banner(ui);
         self.search_bar(ui);
         self.save_notice_panel(ui);
@@ -593,6 +603,8 @@ impl App {
             return;
         }
 
+        // unmap 会把 active sheet 清零，先记下来，重开后恢复
+        self.reload_sheet = self.doc.as_ref().map(|doc| doc.active_sheet());
         if let Some(doc) = self.doc.as_mut() {
             doc.unmap();
         }
@@ -1238,6 +1250,7 @@ impl App {
         {
             self.reload_doc();
         } else {
+            self.reload_sheet = None;
             self.undo_cells.clear();
             self.rebuild_view();
             self.refresh_edit_dimensions();
@@ -1245,6 +1258,40 @@ impl App {
     }
 
     /// 重开当前文件，保留表头/冻结/列宽/滚动与选中格。
+    /// 重开文件后，等后台解析出 sheet 列表，恢复到保存前的 active sheet。
+    fn apply_pending_sheet(&mut self) {
+        let Some(index) = self.pending_sheet else {
+            return;
+        };
+        if self.is_scanning() || self.is_scan_failed() {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            self.pending_sheet = None;
+            return;
+        };
+        if index >= doc.sheets().len() {
+            self.pending_sheet = None;
+            return;
+        }
+        let _ = self.doc.as_mut().unwrap().select_sheet(index);
+        self.pending_sheet = None;
+        self.search.invalidate();
+        self.view = None;
+        self.rebuild_view();
+        self.edit = edit::EditState::new(0, 0);
+        self.edit_text.clear();
+        self.edit_focus = false;
+        self.undo_cells.clear();
+        self.table.sync_selection((0, 0));
+        self.table.pending_row = Some(0);
+        self.table.pending_col = Some(0);
+        let cols = self.doc.as_ref().map(|doc| doc.col_count()).unwrap_or(0);
+        self.table.ensure_cols(cols);
+        self.refresh_edit_dimensions();
+        self.repaint_pending = true;
+    }
+
     fn reload_doc(&mut self) {
         let Some(path) = self.doc.as_ref().map(|doc| doc.path().to_path_buf()) else {
             return;
@@ -1260,8 +1307,23 @@ impl App {
             .unwrap_or("")
             .to_ascii_lowercase();
         let (sel_row, sel_col) = self.edit.selection();
+        // 保存/另存为重开后恢复保存前的 active sheet，别跳回 sheet0。
+        // unmap 会清零 active sheet，所以优先用 save_now 记下的值。
+        let old_sheet = self
+            .reload_sheet
+            .take()
+            .unwrap_or_else(|| self.doc.as_ref().map(|doc| doc.active_sheet()).unwrap_or(0));
         match Doc::open(&path) {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                // xlsx 的 sheet 名可能要等后台解析；就绪前先记下目标，下一帧再恢复
+                let restored = old_sheet > 0
+                    && old_sheet < doc.sheets().len()
+                    && doc.select_sheet(old_sheet).is_ok();
+                self.pending_sheet = if old_sheet > 0 && !restored {
+                    Some(old_sheet)
+                } else {
+                    None
+                };
                 self.ext = ext;
                 let ncols = doc.col_count();
                 let rows = table::display_rows(doc.row_count(), self.header_row);
@@ -1779,6 +1841,144 @@ impl App {
             self.search_jump_pending = false;
             self.jump_search();
         }
+    }
+
+    /// 有多个 sheet 才显示标签栏；单 sheet（csv 等）不凭空长出一条栏。
+    fn has_sheet_tabs(&self) -> bool {
+        if self.is_scanning() || self.is_scan_failed() {
+            return false;
+        }
+        self.doc
+            .as_ref()
+            .map(|doc| doc.sheets().len() > 1)
+            .unwrap_or(false)
+    }
+
+    fn sheet_tabs(&mut self, ui: &mut egui::Ui) {
+        if !self.has_sheet_tabs() {
+            return;
+        }
+        let (active, names) = {
+            let Some(doc) = self.doc.as_ref() else {
+                return;
+            };
+            (
+                doc.active_sheet(),
+                doc.sheets()
+                    .iter()
+                    .map(|sheet| sheet.name.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut clicked = None;
+        egui::Panel::top("sheet_tabs").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (index, name) in names.iter().enumerate() {
+                    if ui.selectable_label(index == active, name).clicked() && index != active {
+                        clicked = Some(index);
+                    }
+                }
+            });
+        });
+        if let Some(index) = clicked {
+            self.switch_sheet(index);
+        }
+    }
+
+    /// 切 sheet：提交当前编辑 → 切 Doc → 同步会话 → 搜索失效/重建视图 →
+    /// 重置筛选/排序/选中/滚动（V1 不做 per-sheet 视图状态，切换即重置且会提示）。
+    fn switch_sheet(&mut self, index: usize) {
+        let Some(current) = self.doc.as_ref().map(|doc| doc.active_sheet()) else {
+            return;
+        };
+        if current == index {
+            return;
+        }
+        // 1) 先把正在编辑的单元格提交；切之前关掉残留的筛选弹窗
+        //    （否则旧 sheet 的条件会被套到新 sheet 上）
+        self.commit_editing_text();
+        self.filter_dialog = None;
+        self.filter_focus = false;
+        // 2) 切换 Doc
+        let select_result = match self.doc.as_mut() {
+            Some(doc) => doc.select_sheet(index),
+            None => return,
+        };
+        if let Err(err) = select_result {
+            self.show_info(err.to_string());
+            return;
+        }
+        let (rows, cols) = match self.doc.as_ref() {
+            Some(doc) => (doc.row_count(), doc.col_count()),
+            None => return,
+        };
+        // 3) 同步编辑会话。每个非 0 sheet 首次进入都必须 set_sheet；
+        //    rows 只能传 doc.row_count()，绝不能传 session.row_count()（含追加行，
+        //    会把基准撑大、保存时写出重复行）。
+        //    撤销栈是会话级的：每次 set_sheet 成功后都 clear_undo（幂等），
+        //    否则在 sheet B 按 Ctrl+Z 会静默撤销 sheet A 的编辑。
+        let mut effective_cols = cols;
+        if let Some(session) = self.session.as_mut() {
+            if let Err(err) = session.set_sheet(index, rows, cols) {
+                // 回滚 Doc，避免后续编辑写到错误的 sheet
+                if let Some(doc) = self.doc.as_mut() {
+                    let _ = doc.select_sheet(current);
+                }
+                self.show_info(err.to_string());
+                return;
+            }
+            session.clear_undo();
+            // appended_rows() 是当前 sheet 的，必须在第一次 set_sheet 之后再算
+            let max_cols = session
+                .appended_rows()
+                .iter()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(0)
+                .max(cols);
+            effective_cols = max_cols;
+            if let Err(err) = session.set_sheet(index, rows, max_cols) {
+                // 第一次已成功，会话已指向新 sheet；不回滚 Doc，只提示
+                self.show_info(err.to_string());
+            } else {
+                session.clear_undo();
+            }
+        }
+        // 4) 视图/搜索失效，重建视图
+        self.search.invalidate();
+        let had_view_state = self.filters.is_active() || self.sort.is_some();
+        self.filters.clear_all();
+        self.sort = None;
+        self.view = None;
+        self.rebuild_view();
+        // 5) 每个 sheet 从干净状态开始：选中、滚动、编辑缓冲、UI 撤销映射
+        self.edit =
+            edit::EditState::new(table::display_rows(rows, self.header_row), effective_cols);
+        self.edit_text.clear();
+        self.edit_focus = false;
+        let had_undo = !self.undo_cells.is_empty();
+        self.undo_cells.clear();
+        self.table.sync_selection((0, 0));
+        self.table.pending_row = Some(0);
+        self.table.pending_col = Some(0);
+        self.table.ensure_cols(effective_cols);
+        self.refresh_edit_dimensions();
+        // refresh 会按 doc.col_count() 重置列数；追加行可能更宽，取 max
+        let (display_rows, _) = self.edit.dimensions();
+        self.edit.set_dimensions(display_rows, effective_cols);
+        self.search_jump_pending = false;
+        // 6) 筛选/排序/撤销历史被重置必须让用户看见（图标也会随状态熄灭）
+        if had_view_state || had_undo {
+            let mut message = String::from("已切换工作表");
+            if had_view_state {
+                message.push_str("，筛选/排序已清除");
+            }
+            if had_undo {
+                message.push_str("，撤销历史已清除");
+            }
+            self.show_info(message);
+        }
+        self.repaint_pending = true;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -3551,6 +3751,316 @@ mod tests {
             .map(|s| s.edited_cell(1, 0).is_none())
             .unwrap_or(true));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn make_multisheet_xlsx(path: &std::path::Path) {
+        use rust_xlsxwriter::Workbook;
+        let mut wb = Workbook::new();
+        let ws0 = wb.add_worksheet();
+        ws0.set_name("数据").unwrap();
+        ws0.write_string(0, 0, "h").unwrap();
+        ws0.write_string(1, 0, "a").unwrap();
+        ws0.write_string(2, 0, "b").unwrap();
+        let ws1 = wb.add_worksheet();
+        ws1.set_name("汇总").unwrap();
+        ws1.write_string(0, 0, "h1").unwrap();
+        ws1.write_string(0, 1, "h2").unwrap();
+        ws1.write_string(1, 0, "x").unwrap();
+        ws1.write_string(1, 1, "y").unwrap();
+        ws1.write_string(2, 0, "z").unwrap();
+        let ws2 = wb.add_worksheet();
+        ws2.set_name("第三张").unwrap();
+        ws2.write_string(0, 0, "q").unwrap();
+        ws2.write_string(0, 1, "r").unwrap();
+        ws2.write_string(0, 2, "s").unwrap();
+        wb.save(path).unwrap();
+    }
+
+    #[test]
+    fn 多sheet标签与切换行列() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("csv-reader-f3-sheets-{}.xlsx", std::process::id()));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        {
+            let doc = app.doc.as_ref().unwrap();
+            let names: Vec<String> = doc.sheets().iter().map(|s| s.name.clone()).collect();
+            assert_eq!(names, vec!["数据", "汇总", "第三张"]);
+            assert!(app.has_sheet_tabs(), "多 sheet 应显示标签栏");
+        }
+
+        let (_, texts) = frame(&mut app, egui::vec2(1200.0, 720.0));
+        for name in ["数据", "汇总", "第三张"] {
+            assert!(
+                texts.iter().any(|t| t == name),
+                "缺少标签 {name}：{texts:?}"
+            );
+        }
+
+        app.switch_sheet(1);
+        {
+            let doc = app.doc.as_ref().unwrap();
+            assert_eq!(doc.active_sheet(), 1);
+            assert_eq!(doc.row_count(), 3);
+            assert_eq!(doc.col_count(), 2);
+        }
+        assert_eq!(app.edit.dimensions(), (2, 2), "表头外 2 行 2 列");
+        assert_eq!(app.edit.selection(), (0, 0));
+
+        app.switch_sheet(2);
+        assert_eq!(app.doc.as_ref().unwrap().row_count(), 1);
+        assert_eq!(app.doc.as_ref().unwrap().col_count(), 3);
+        assert_eq!(app.edit.dimensions(), (0, 3));
+
+        app.switch_sheet(0);
+        assert_eq!(app.doc.as_ref().unwrap().active_sheet(), 0);
+        assert_eq!(app.edit.dimensions(), (2, 1));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 切sheet编辑互相独立() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-edit-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        app.refresh_edit_dimensions();
+
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('X'));
+        app.feed_key(edit::Key::Enter);
+        assert_eq!(app.session.as_ref().unwrap().sheet(), 0);
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("X"));
+
+        app.switch_sheet(1);
+        assert_eq!(app.session.as_ref().unwrap().sheet(), 1);
+        assert_eq!(app.cell_display_value(0, 0), "x");
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('Y'));
+        app.feed_key(edit::Key::Enter);
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("Y"));
+
+        app.switch_sheet(0);
+        assert_eq!(app.session.as_ref().unwrap().sheet(), 0);
+        assert_eq!(app.cell_display_value(0, 0), "X");
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("X"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 切sheet追加行基准不翻倍() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-append-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+
+        app.append_row();
+        assert_eq!(app.session.as_ref().unwrap().row_count(), 4, "3 + 1");
+        app.switch_sheet(1);
+        app.switch_sheet(0);
+        assert_eq!(app.session.as_ref().unwrap().sheet(), 0);
+        assert_eq!(app.doc.as_ref().unwrap().row_count(), 3);
+        assert_eq!(
+            app.session.as_ref().unwrap().row_count(),
+            4,
+            "基准不能被 session.row_count() 撑大，否则保存会多出重复行"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 切sheet重置筛选并提示() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-filter-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+
+        app.filters.set(0, Filter::Contains("a".to_string()));
+        app.rebuild_view();
+        assert!(app.filters.is_active());
+        app.open_filter(0);
+        assert!(app.filter_dialog.is_some());
+
+        app.switch_sheet(1);
+        assert!(
+            app.filter_dialog.is_none(),
+            "切 sheet 必须关掉残留的筛选弹窗"
+        );
+        assert!(!app.filters.is_active(), "切 sheet 应清除筛选");
+        assert!(app.sort.is_none(), "切 sheet 应清除排序");
+        let info = app
+            .save_notice
+            .as_ref()
+            .and_then(|notice| notice.info.as_deref())
+            .unwrap_or("");
+        assert!(info.contains("筛选"), "应提示筛选被清除：{info}");
+
+        app.switch_sheet(0);
+        assert!(!app.filters.is_active());
+        assert!(app.sort.is_none());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 切sheet后首次编辑保存落到正确sheet() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-first-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        app.refresh_edit_dimensions();
+
+        // 不点任何格子、不先编辑，直接切到「汇总」
+        app.switch_sheet(1);
+        assert!(app.session.is_none(), "还没编辑，会话应仍是懒创建");
+
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('Z'));
+        app.feed_key(edit::Key::Enter);
+        {
+            let session = app.session.as_ref().unwrap();
+            assert_eq!(session.sheet(), 1, "首次编辑必须落在当前 sheet");
+            assert_eq!(session.edited_cell(1, 0), Some("Z"));
+        }
+
+        app.save_now();
+        wait_scan_done(&app);
+        // 真机上重开是后台解析，下一帧才恢复；这里用一帧模拟
+        frame(&mut app, egui::vec2(1200.0, 720.0));
+        assert_eq!(
+            app.doc.as_ref().unwrap().active_sheet(),
+            1,
+            "保存后应停在保存前的工作表"
+        );
+
+        // 重新打开文件核对落盘：sheet0 的 a 不能被写，汇总的 x 变 Z
+        let mut check = Doc::open(&path).unwrap();
+        let _ = check.wait_ready();
+        check.select_sheet(0).unwrap();
+        assert_eq!(check.page(1, 1)[0][0], "a", "sheet0 A2 不能被写");
+        check.select_sheet(1).unwrap();
+        assert_eq!(check.page(1, 1)[0][0], "Z", "汇总的 x 应变成 Z");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 切sheet清撤销历史() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-undo-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        app.refresh_edit_dimensions();
+
+        app.switch_sheet(1);
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('X'));
+        app.feed_key(edit::Key::Enter);
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("X"));
+
+        app.switch_sheet(2);
+        let info = app
+            .save_notice
+            .as_ref()
+            .and_then(|notice| notice.info.as_deref())
+            .unwrap_or("");
+        assert!(info.contains("撤销历史"), "应提示撤销历史已清除：{info}");
+
+        // 在 sheet2 按 Ctrl+Z：历史已清，不能撤掉 sheet1 的编辑
+        app.feed_key(edit::Key::CtrlZ);
+        app.switch_sheet(1);
+        assert_eq!(
+            app.session.as_ref().unwrap().edited_cell(1, 0),
+            Some("X"),
+            "切 sheet 后 Ctrl+Z 不得静默撤销另一个 sheet 的编辑"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 追加行保存重开只出现一次() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "csv-reader-f3-sheets-append-save-{}.xlsx",
+            std::process::id()
+        ));
+        make_multisheet_xlsx(&path);
+
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        wait_scan_done(&app);
+        app.refresh_edit_dimensions();
+
+        app.append_row();
+        app.feed_key(edit::Key::Char('P'));
+        app.feed_key(edit::Key::Enter);
+        app.switch_sheet(1);
+        app.switch_sheet(0);
+        app.save_now();
+        wait_scan_done(&app);
+
+        let mut check = Doc::open(&path).unwrap();
+        let _ = check.wait_ready();
+        check.select_sheet(0).unwrap();
+        assert_eq!(check.row_count(), 4, "3 行 + 追加 1 行");
+        assert_eq!(check.page(3, 1)[0][0], "P", "追加内容只出现一次");
+        assert_eq!(check.page(1, 1)[0][0], "a", "原数据不能被写坏");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 单sheet不显示标签栏() {
+        let path = temp_csv("single-sheet", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.refresh_edit_dimensions();
+        assert!(!app.has_sheet_tabs(), "csv 不应出现标签栏");
         let _ = std::fs::remove_file(&path);
     }
 

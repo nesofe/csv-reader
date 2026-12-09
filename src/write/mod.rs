@@ -166,6 +166,9 @@ impl EditSession {
             false
         };
         let sheet_count = doc.sheets().len().max(1);
+        // 会话从 core 的当前活动 sheet 开始；否则会把活动 sheet 的行数写进
+        // base_rows[0]，保存时编辑落错 sheet。文本文件 active_sheet() 恒为 0。
+        let active_sheet = doc.active_sheet().min(sheet_count - 1);
 
         let mut base_rows = vec![0usize; sheet_count];
         let mut cols = vec![doc.col_count(); sheet_count];
@@ -197,7 +200,7 @@ impl EditSession {
                 cols[0] = cols[0].max(max_fields);
             }
             Kind::Xlsx => {
-                base_rows[0] = doc.row_count();
+                base_rows[active_sheet] = doc.row_count();
             }
             _ => {}
         }
@@ -210,6 +213,7 @@ impl EditSession {
             crlf,
             read_only,
             unsupported_encoding,
+            active_sheet,
             base_rows,
             cols,
             text_rows,
@@ -225,6 +229,7 @@ impl EditSession {
         crlf: bool,
         read_only: bool,
         unsupported_encoding: Option<String>,
+        sheet: usize,
         base_rows: Vec<usize>,
         cols: Vec<usize>,
         text_rows: Vec<Vec<String>>,
@@ -241,7 +246,7 @@ impl EditSession {
             base_rows,
             cols,
             text_rows,
-            sheet: 0,
+            sheet,
             edits: HashMap::new(),
             appended: vec![Vec::new(); sheets],
             undo: Vec::new(),
@@ -366,6 +371,15 @@ impl EditSession {
         self.undo.push(UndoOp::Append { sheet });
         self.appended[sheet].push(fields);
         Ok(())
+    }
+
+    /// 清空撤销历史。
+    ///
+    /// 撤销栈是**会话级**的，不在 sheet 上隔离；切 sheet 时 UI 必须调用，
+    /// 否则 `Ctrl+Z` 会静默撤销另一个 sheet 的未保存编辑。只清历史，
+    /// 不清 `edits` / `appended`（那些改动仍应保留并可保存）。
+    pub fn clear_undo(&mut self) {
+        self.undo.clear();
     }
 
     /// 撤销上一次编辑操作。没有可撤销项时返回 false。
@@ -638,6 +652,7 @@ impl EditSession {
                     false,
                     false,
                     None,
+                    0,
                     base_rows,
                     cols,
                     Vec::new(),
@@ -651,6 +666,7 @@ impl EditSession {
                 false,
                 false,
                 None,
+                0,
                 vec![0],
                 vec![0],
                 Vec::new(),

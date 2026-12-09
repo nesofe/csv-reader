@@ -89,6 +89,8 @@ pub struct App {
     view: Option<ViewCache>,
     /// 列筛选弹窗
     filter_dialog: Option<FilterDialog>,
+    /// 筛选弹窗打开后请求一次焦点（文本输入框）
+    filter_focus: bool,
     /// 单元格编辑框的文本（由 egui::TextEdit 持有；IME/光标/选区原生支持）
     edit_text: String,
     /// 进入编辑后请求一次焦点
@@ -260,6 +262,7 @@ impl Default for App {
             sort: None,
             view: None,
             filter_dialog: None,
+            filter_focus: false,
             edit_text: String::new(),
             edit_focus: false,
             undo_cells: Vec::new(),
@@ -306,6 +309,7 @@ impl App {
                 self.filters.clear_all();
                 self.sort = None;
                 self.filter_dialog = None;
+                self.filter_focus = false;
                 self.view = None;
                 self.edit_text.clear();
                 self.edit_focus = false;
@@ -328,6 +332,8 @@ impl App {
             && !self.is_scanning()
             && !self.is_scan_failed()
         {
+            // 打开跳转框前先提交正在编辑的单元格
+            self.commit_editing_text();
             self.goto.open();
         }
         // Ctrl+F 搜索（与跳转同样的 ready gate）
@@ -348,6 +354,7 @@ impl App {
         self.advance_search(ui.ctx());
 
         self.toolbar(ui);
+        self.reload_error_banner(ui);
         self.search_bar(ui);
         self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
@@ -403,6 +410,9 @@ impl App {
         if !requested {
             return;
         }
+        // 关窗前先提交正在编辑的单元格：否则「保存并关闭」会漏掉缓冲，
+        // 而且单元格 TextEdit 会继续持有焦点，让三选一弹窗的按钮点不动。
+        self.commit_editing_text();
         // 弹窗已经开着时用户再点 ×，仍必须 CancelClose：
         // 否则 eframe 看到输出里没有 CancelClose 就直接关窗，未保存改动全丢。
         if self.close_confirm || self.is_dirty() {
@@ -488,6 +498,7 @@ impl App {
 
     /// 打开另存为弹窗，默认建议一个不覆盖原文件的路径。
     fn open_save_as(&mut self) {
+        self.commit_editing_text();
         let suggested = self
             .doc
             .as_ref()
@@ -732,8 +743,15 @@ impl App {
 
     /// 本帧键盘 → [`edit::Key`]。跳转对话框打开时不抢键盘。
     fn handle_edit_keys(&mut self, ctx: &egui::Context) {
-        // 搜索框/跳转框是文本输入，键盘先归它们
-        if self.goto.visible || self.search_open {
+        // 任何弹窗/文本输入打开时都不能把键盘喂给表格：
+        // 否则在筛选/另存为/打开文件的输入框里打字会去改选中的单元格。
+        if self.goto.visible
+            || self.search_open
+            || self.filter_dialog.is_some()
+            || self.save_as.is_some()
+            || self.open_dialog.is_some()
+            || self.close_confirm
+        {
             return;
         }
         let Some(doc) = self.doc.as_ref() else {
@@ -1309,6 +1327,8 @@ impl App {
 
     /// 打开某列的筛选弹窗：先扫一遍该列的值（有上限），再按现有筛选预填。
     fn open_filter(&mut self, col: usize) {
+        // 打开弹窗前先把正在编辑的单元格提交，别让字符继续留在那里
+        self.commit_editing_text();
         let Some(doc) = self.doc.as_ref() else {
             return;
         };
@@ -1346,11 +1366,20 @@ impl App {
             }
             Some(Filter::Values(_)) | None => {}
         }
+        self.filter_focus = dialog.mode != FilterMode::Values;
         self.filter_dialog = Some(dialog);
     }
 
-    /// 点「打开文件」：Windows 用系统原生文件浏览器；其它平台回退到路径输入框。
+    /// 点「打开文件」：**先提交正在编辑的单元格**，再走平台分支。
+    ///
+    /// 合并说明：这里同时保留了两条修复——
+    /// - 来自 PR #3：`commit_editing_text()` 必须在**任何**打开路径之前调用，
+    ///   否则用户正在编辑的内容会随着文件切换被丢弃；
+    /// - 来自 PR #4：Windows 用系统原生文件浏览器，其它平台回退到零依赖路径输入框。
     fn open_open_dialog(&mut self) {
+        // PR #3：打开任何文件前先把编辑缓冲落进会话，避免丢改动。
+        self.commit_editing_text();
+
         #[cfg(windows)]
         {
             // rfd 的 pick_file 是阻塞调用：Windows 上原生对话框自带消息循环，
@@ -1368,6 +1397,7 @@ impl App {
                 }
             }
         }
+
         #[cfg(not(windows))]
         {
             self.open_dialog = Some(String::new());
@@ -1376,7 +1406,7 @@ impl App {
         }
     }
 
-    /// 「打开文件」路径弹窗（Linux 回退，零依赖）。
+    /// 「打开文件」路径弹窗（零依赖，替代系统文件对话框）。
     fn open_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut path) = self.open_dialog.clone() else {
             return;
@@ -1483,11 +1513,15 @@ impl App {
                         }
                     }
                     FilterMode::Contains => {
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut dialog.contains)
                                 .hint_text("包含文本（不区分大小写）")
                                 .desired_width(260.0),
                         );
+                        if self.filter_focus {
+                            resp.request_focus();
+                            self.filter_focus = false;
+                        }
                     }
                     FilterMode::Compare => {
                         ui.horizontal(|ui| {
@@ -1500,11 +1534,15 @@ impl App {
                                         ui.selectable_value(&mut dialog.cmp, cmp, cmp_label(cmp));
                                     }
                                 });
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut dialog.operand)
                                     .hint_text("操作数")
                                     .desired_width(160.0),
                             );
+                            if self.filter_focus {
+                                resp.request_focus();
+                                self.filter_focus = false;
+                            }
                         });
                     }
                 }
@@ -1638,8 +1676,8 @@ impl App {
                 self.commit_editing_text();
                 let _ = self.edit.select(display_row, col);
                 sync_edit_view(&self.edit, &mut self.table);
-                self.table.pending_row = Some(display_row);
-                self.repaint_pending = true;
+                // 只把命中滚进可视区；已经可见就别整表跳位（否则点一次闪一次）
+                self.table.reveal(display_row, col);
                 return;
             }
             self.search.next();
@@ -1690,19 +1728,24 @@ impl App {
                 }
                 ui.checkbox(&mut self.search_current_col, "仅当前列");
                 ui.separator();
-                if self.search.is_scanning() {
-                    ui.label(format!(
+                // 固定宽度的计数：位数变化不再挤动后面的按钮（避免整条栏跳动）
+                let counter = if self.search.is_scanning() {
+                    format!(
                         "搜索中… {}/{}",
                         self.search.scanned_rows(),
                         self.search.total_rows()
-                    ));
+                    )
                 } else {
-                    ui.label(format!(
+                    format!(
                         "第 {} / 共 {} 个",
                         self.search.current_index(),
                         self.search.count()
-                    ));
-                }
+                    )
+                };
+                ui.add_sized(
+                    [190.0, ui.spacing().interact_size.y],
+                    egui::Label::new(counter),
+                );
                 if ui.button("上一个").clicked() {
                     prev = true;
                 }
@@ -1803,6 +1846,7 @@ impl App {
                         changed = true;
                     }
                     if ui.button("跳转 (Ctrl+G)").clicked() {
+                        self.commit_editing_text();
                         self.goto.open();
                     }
                 });
@@ -1844,8 +1888,12 @@ impl App {
                 }
             });
 
-            if let Some(err) = &self.error {
-                ui.colored_label(ERR_COLOR, err);
+            // 打开阶段失败（doc 还没建立）仍用这一行兜底；已打开文件的
+            // 重开失败由 reload_error_banner 显示，避免同一条错误出现两遍。
+            if self.doc.is_none() {
+                if let Some(err) = &self.error {
+                    ui.colored_label(ERR_COLOR, err);
+                }
             }
         });
         if open_clicked {
@@ -1869,6 +1917,26 @@ impl App {
             self.rebuild_view();
             self.refresh_edit_dimensions();
         }
+    }
+
+    /// 重开失败提示条：保存后重开 / 另存为后切换失败时，doc 仍是旧值，
+    /// 表格照常可画，错误只写在 `self.error` 里。此时改动**已经写入文件**，
+    /// 底部的「已保存」也是真的；提示条要说清「看到的是旧视图，不是没存上」。
+    fn reload_error_banner(&mut self, ui: &mut egui::Ui) {
+        if self.doc.is_none() {
+            return;
+        }
+        let Some(err) = self.error.as_ref() else {
+            return;
+        };
+        egui::Panel::top("reload_error_banner").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ERR_COLOR, "保存已写入文件，但重新打开失败：");
+                ui.label(format!(
+                    "{err}。当前表格显示的是上次成功载入的内容（可能不是刚保存的文件）；请重新打开文件查看最新内容后再继续编辑。"
+                ));
+            });
+        });
     }
 
     fn persist_prefs(&mut self) {
@@ -2870,6 +2938,42 @@ mod tests {
     }
 
     #[test]
+    fn 打开跳转框前提交编辑() {
+        let path = temp_csv("goto-commit", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        assert!(app.edit.is_editing());
+
+        frame_with_key(&mut app, egui::Key::G, egui::Modifiers::COMMAND);
+        assert!(app.goto.visible, "Ctrl+G 应打开跳转框");
+        assert!(!app.edit.is_editing(), "打开跳转框前应提交编辑");
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("9"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 关窗前提交编辑() {
+        let path = temp_csv("close-commit", "a,b\n1,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.feed_key(edit::Key::Char('9'));
+        assert!(app.edit.is_editing());
+
+        frame_with_close(&mut app);
+        assert!(app.close_confirm, "有改动应弹三选一");
+        assert!(!app.edit.is_editing(), "关窗前应提交编辑");
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("9"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn 关窗弹窗开着时再点叉仍要拦截() {
         let path = temp_csv("close-twice", "a,b\n1,2\n");
         let mut app = App::default();
@@ -3053,7 +3157,7 @@ mod tests {
         app.search.next();
         app.jump_search();
         assert_eq!(app.edit.selection(), (2, 0), "显示行 2 是第二个「北京」");
-        assert_eq!(app.table.pending_row, Some(2));
+        // 现在只把命中滚进可视区，不再无条件滚到顶部（避免点一次闪一次）
 
         // 上一个回到第一个
         app.search.prev();
@@ -3461,6 +3565,70 @@ mod tests {
     }
 
     #[test]
+    fn 筛选弹窗输入不落到单元格() {
+        let path = temp_csv("filter-focus", "城市,备注\n北京,1\n上海,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+
+        // 正在编辑时打开筛选：应先提交，不能让字符继续留在单元格
+        app.edit.select(0, 0);
+        app.feed_key(edit::Key::Char('9'));
+        assert!(app.edit.is_editing());
+        app.open_filter(0);
+        assert!(!app.edit.is_editing(), "打开筛选应先提交编辑");
+        assert_eq!(app.session.as_ref().unwrap().edited_cell(1, 0), Some("9"));
+
+        // 切到「包含」并聚焦输入框，发字符：应进弹窗，不进单元格
+        if let Some(dialog) = app.filter_dialog.as_mut() {
+            dialog.mode = FilterMode::Contains;
+        }
+        app.filter_focus = true;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        run_frame(&ctx, &mut app, Vec::new());
+        run_frame(&ctx, &mut app, vec![egui::Event::Text("北".to_string())]);
+        let dialog = app.filter_dialog.as_ref().expect("筛选弹窗应还在");
+        assert_eq!(dialog.contains, "北", "字符应进入筛选输入框");
+        assert!(!app.edit.is_editing(), "字符不能触发单元格编辑");
+        assert_eq!(
+            app.cell_display_value(0, 0),
+            "9",
+            "单元格内容不应被字符改写"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 搜索上下跳不强制滚动() {
+        let path = temp_csv("search-scroll", "a\n北京\n北京\n北京\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        app.header_row = true;
+        app.refresh_edit_dimensions();
+        app.open_search();
+        app.search_input = "北京".to_string();
+        app.search.set_query("北京");
+        scan_search_to_end(&mut app);
+
+        // 渲染一帧，让表格记下可视行；同时消耗自动跳转留下的 pending_row
+        frame(&mut app, egui::vec2(1200.0, 720.0));
+        app.table.pending_row = None;
+
+        app.search.next();
+        app.jump_search();
+        assert_eq!(app.edit.selection(), (1, 0), "第二个命中在显示行 1");
+        assert!(
+            app.table.pending_row.is_none(),
+            "命中已在可视区时不该强制把表滚到顶部（点一次闪一次）"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn 打开文件入口与路径校验() {
         // 空白界面必须有可点的「打开文件」
         let mut blank = App::default();
@@ -3705,6 +3873,55 @@ mod tests {
         let (_, texts) = frame(&mut app, egui::vec2(700.0, 400.0));
         assert!(has(&texts, "gamma"), "目标列应进入可视区：{texts:?}");
         assert!(!has(&texts, "alpha"), "第一列应被横向滚走：{texts:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn 保存后重开失败要同时显示已保存与旧视图提示() {
+        // 旧视图里放一个可断言的单元格，证明重开失败后表格没有被清空/替换。
+        let path = temp_csv("reload-fail", "a,b\n旧数据,2\n");
+        let mut app = App::default();
+        app.load(path.to_string_lossy().into_owned());
+        assert!(app.doc.is_some());
+        wait_scan_done(&app);
+
+        // 模拟 save 成功后的现场：底部已经有一条「已保存」报告，
+        // 紧接着 reload_path 失败（xlsx 保存后重开 / 另存为后切换）。
+        app.save_notice = Some(SaveNotice::from_report(SaveReport {
+            target: path.clone(),
+            backup: None,
+            rows_written: 1,
+            warnings: Vec::new(),
+        }));
+        app.reload_path(PathBuf::from("/definitely/not/here.csv"));
+        assert!(app.doc.is_some(), "重开失败时旧 doc 仍在（要兜底的场景）");
+        assert!(app.error.is_some());
+
+        let (_, texts) = frame(&mut app, egui::vec2(1100.0, 720.0));
+        // 旧数据仍然画着，且「已保存」没有被横幅顶掉：两者必须同时可见。
+        assert!(
+            texts.iter().any(|t| t.contains("旧数据")),
+            "重开失败后仍应显示旧表格：{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("已保存")),
+            "保存成功的提示不能被错误横幅顶掉：{texts:?}"
+        );
+        // 文案必须与事实一致：改动已落盘，只是视图没更新。
+        let banner_count = texts
+            .iter()
+            .filter(|t| t.contains("保存已写入文件，但重新打开失败"))
+            .count();
+        assert_eq!(banner_count, 1, "错误横幅只应出现一次：{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("上次成功载入的内容")),
+            "必须说明当前显示的是旧视图：{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("可能尚未生效")),
+            "改动已经写入文件，不能再写「可能尚未生效」：{texts:?}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

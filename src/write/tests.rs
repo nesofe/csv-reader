@@ -672,6 +672,92 @@ fn appended_rows_are_visible_before_save_and_undo_removes_them() {
 }
 
 #[test]
+fn session_starts_on_doc_active_sheet() {
+    let tmp = Tmp::new("active-sheet");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let mut doc = Doc::open(&path).unwrap();
+    doc.wait_ready().unwrap();
+    doc.select_sheet(1).unwrap();
+    assert_eq!(doc.active_sheet(), 1, "测试前提：活动 sheet 是「汇总」");
+
+    let session = EditSession::new(&doc);
+    assert_eq!(
+        session.sheet(),
+        1,
+        "EditSession::new 必须从 doc.active_sheet() 开始，不能固定 0"
+    );
+}
+
+#[test]
+fn editing_active_sheet_does_not_write_sheet0() {
+    let tmp = Tmp::new("active-write");
+    let path = tmp.path("book.xlsx");
+    make_xlsx(&path);
+
+    let mut doc = Doc::open(&path).unwrap();
+    doc.wait_ready().unwrap();
+    doc.select_sheet(1).unwrap(); // 汇总
+    let mut session = EditSession::new(&doc);
+    drop(doc);
+
+    // 「汇总」A1 原值 2.5；改成 9 后保存，不能落到第一个 sheet「数据」
+    session.set_cell(0, 0, "9".into()).unwrap();
+    session.save(None).unwrap();
+
+    let mut wb = open_xlsx(&path);
+    assert_eq!(
+        wb.worksheet_range("汇总").unwrap().get((0, 0)),
+        Some(&Data::Float(9.0)),
+        "编辑必须落在活动 sheet「汇总」"
+    );
+    assert_eq!(
+        wb.worksheet_range("数据").unwrap().get((0, 0)),
+        Some(&Data::String("007".into())),
+        "第一个 sheet「数据」的 007 不能被误写"
+    );
+}
+
+#[test]
+fn text_session_starts_on_sheet0() {
+    let tmp = Tmp::new("active-text");
+    let path = tmp.path("data.csv");
+    write(&path, b"a,b\n1,2\n");
+
+    let doc = Doc::open(&path).unwrap();
+    assert_eq!(doc.active_sheet(), 0, "文本文件只有 sheet 0");
+    let session = EditSession::new(&doc);
+    assert_eq!(session.sheet(), 0);
+}
+
+#[test]
+fn clear_undo_discards_history_but_keeps_pending_edits() {
+    let tmp = Tmp::new("clear-undo");
+    let path = tmp.path("data.csv");
+    write(&path, b"a,b\n1,2\n");
+
+    let mut session = csv_session(&path);
+    session.set_cell(1, 1, "x".into()).unwrap();
+    session.append_row(vec!["5".into(), "6".into()]).unwrap();
+    assert!(session.dirty());
+    let rows_before = session.row_count();
+
+    session.clear_undo();
+    assert!(
+        !session.undo(),
+        "clear_undo 后没有可撤销项，undo 必须返回 false"
+    );
+    assert_eq!(
+        session.edited_cell(1, 1),
+        Some("x"),
+        "清历史不能清掉待保存的编辑"
+    );
+    assert_eq!(session.row_count(), rows_before, "追加行不能被误撤");
+    assert!(session.dirty());
+}
+
+#[test]
 fn appended_rows_are_per_sheet() {
     let tmp = Tmp::new("appended-sheet");
     let path = tmp.path("book.xlsx");

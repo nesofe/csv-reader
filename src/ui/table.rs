@@ -15,17 +15,9 @@ use egui::text::LayoutJob;
 use crate::core::Doc;
 use crate::write::EditSession;
 
-/// 每行高度（REQ-040：行高一致）。
-pub const ROW_H: f32 = 20.0;
-/// 表头高度。
-pub const HEADER_H: f32 = 24.0;
-/// 行号列宽度（始终冻结）。
-pub const ROW_NUM_W: f32 = 64.0;
-pub const COL_MIN: f32 = 40.0;
-pub const COL_MAX: f32 = 800.0;
-pub const COL_DEFAULT: f32 = 120.0;
-/// 单元格左右内边距。
-pub const CELL_PAD: f32 = 4.0;
+use super::style;
+/// 表格度量集中在 `style.rs`：行高、表头高、列宽、内边距都从那里取。
+pub use super::style::{CELL_PAD, COL_DEFAULT, COL_MAX, COL_MIN, HEADER_H, ROW_H, ROW_NUM_W};
 
 /// 双击自适应时最多采样多少行（百万行全量测量会把 UI 卡住）。
 const AUTOFIT_ROWS: usize = 500;
@@ -254,24 +246,16 @@ impl TableView {
         let visuals = ui.visuals();
         let dark = visuals.dark_mode;
         let panel_fill = visuals.panel_fill;
-        let stripe = mix(
-            panel_fill,
-            if dark { Color32::WHITE } else { Color32::BLACK },
-            0.045,
-        );
-        let header_bg = mix(
-            panel_fill,
-            if dark { Color32::WHITE } else { Color32::BLACK },
-            0.10,
-        );
+        let stripe = style::zebra(panel_fill, dark);
+        let header_bg = style::table_header_bg(panel_fill, dark);
         let text_color = visuals.text_color();
         let weak = visuals.weak_text_color();
         let line = visuals.widgets.noninteractive.bg_stroke.color;
         let accent = visuals.selection.bg_fill;
 
-        let body_font = FontId::monospace(12.0);
-        let num_font = FontId::monospace(11.0);
-        let head_font = FontId::proportional(13.0);
+        let body_font = style::cell_font();
+        let num_font = style::row_num_font();
+        let head_font = style::table_header_font();
 
         let avail = ui.available_rect_before_wrap();
         if avail.width() < COL_MIN + ROW_NUM_W || avail.height() < HEADER_H + ROW_H {
@@ -418,10 +402,10 @@ impl TableView {
                     let rect = Rect::from_min_size(pos2(origin.x + cx, y), vec2(cw, ROW_H));
                     let is_sel = i == sel.0 && c == sel.1;
                     if let Some(is_current) = hit_at(c) {
-                        painter.rect_filled(rect, 0.0, hit_color(bg, is_current, accent));
+                        painter.rect_filled(rect, 0.0, style::search_hit_bg(bg, dark, is_current));
                     }
                     if is_sel {
-                        painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
+                        painter.rect_filled(rect, 0.0, style::mix(bg, accent, 0.45));
                     }
                     if editing_cell != Some((i, c)) {
                         let text = cell_at(c);
@@ -456,10 +440,10 @@ impl TableView {
                     );
                     let is_sel = i == sel.0 && sel.1 == 0;
                     if let Some(is_current) = hit_at(0) {
-                        painter.rect_filled(rect, 0.0, hit_color(bg, is_current, accent));
+                        painter.rect_filled(rect, 0.0, style::search_hit_bg(bg, dark, is_current));
                     }
                     if is_sel {
-                        painter.rect_filled(rect, 0.0, mix(bg, accent, 0.45));
+                        painter.rect_filled(rect, 0.0, style::mix(bg, accent, 0.45));
                     }
                     if editing_cell != Some((i, 0)) {
                         let text = cell_at(0);
@@ -619,7 +603,7 @@ impl TableView {
             }
             let cell = Rect::from_min_size(pos2(cx, rect.top()), vec2(cw, HEADER_H));
             if self.selected_col == Some(c) {
-                painter.rect_filled(cell, 0.0, mix(bg, accent, 0.35));
+                painter.rect_filled(cell, 0.0, style::mix(bg, accent, 0.35));
             }
             let title = titles.get(c).map(String::as_str).unwrap_or("");
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
@@ -646,7 +630,7 @@ impl TableView {
                 vec2(frozen_w, HEADER_H),
             );
             if self.selected_col == Some(0) {
-                painter.rect_filled(cell, 0.0, mix(bg, accent, 0.35));
+                painter.rect_filled(cell, 0.0, style::mix(bg, accent, 0.35));
             }
             let title = titles.first().map(String::as_str).unwrap_or("");
             paint_clipped_text(painter, cell, title, font, text_color, Align::Min);
@@ -833,8 +817,8 @@ impl TableView {
         }
 
         let painter = ui.painter();
-        let body_font = FontId::monospace(12.0);
-        let head_font = FontId::proportional(13.0);
+        let body_font = style::cell_font();
+        let head_font = style::table_header_font();
         let measure = |s: &str| {
             painter
                 .layout_no_wrap(s.to_string(), body_font.clone(), Color32::WHITE)
@@ -1040,7 +1024,7 @@ fn paint_filter_icon(
         pos2(cell.right() - 11.0, cell.center().y),
         egui::Align2::CENTER_CENTER,
         "▼",
-        FontId::proportional(9.0),
+        FontId::proportional(style::FONT_TABLE_ICON),
         if active { accent } else { text_color },
     );
 }
@@ -1051,23 +1035,9 @@ fn paint_sort_icon(painter: &Painter, cell: Rect, desc: bool, accent: Color32) {
         pos2(cell.right() - 28.0, cell.center().y),
         egui::Align2::CENTER_CENTER,
         if desc { "▼" } else { "▲" },
-        FontId::proportional(9.0),
+        FontId::proportional(style::FONT_TABLE_ICON),
         accent,
     );
-}
-
-/// 搜索命中的底色：普通命中黄色，当前命中用强调色。
-fn hit_color(bg: Color32, is_current: bool, accent: Color32) -> Color32 {
-    if is_current {
-        mix(bg, accent, 0.55)
-    } else {
-        mix(bg, Color32::from_rgb(255, 214, 64), 0.45)
-    }
-}
-
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let f = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
-    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
 #[cfg(test)]

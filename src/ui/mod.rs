@@ -33,13 +33,20 @@ use crate::write::{EditSession, SaveReport, WriteError};
 
 mod config;
 mod goto;
+mod style;
 mod table;
 
 use config::Prefs;
 use table::TableView;
 
-const ERR_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 80, 80);
-const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(220, 160, 60);
+/// 错误 / 警告色按当前主题取（深色浅色都可读），见 `style.rs`。
+fn err_color(ui: &egui::Ui) -> egui::Color32 {
+    style::error(ui.visuals().dark_mode)
+}
+
+fn warn_color(ui: &egui::Ui) -> egui::Color32 {
+    style::warning(ui.visuals().dark_mode)
+}
 
 pub struct App {
     pub doc: Option<Doc>,
@@ -100,6 +107,8 @@ pub struct App {
     open_dialog: Option<String>,
     open_focus: bool,
     open_error: Option<String>,
+    /// 视觉规范是否已经应用到当前 `egui::Context`（每个 Context 只应用一次）。
+    style_applied: bool,
 }
 
 /// 一次视图重算的结果（Doc 原始行号 + 通过筛选的追加行下标）。
@@ -213,6 +222,10 @@ impl GotoState {
 /// 每帧把 `Doc::scan()` 归纳成「这一帧该画什么」。
 enum ScanUi {
     Blank,
+    /// 打开阶段就失败（文件不存在 / 无权限 / 被占用），此时还没有 Doc。
+    OpenFailed {
+        error: String,
+    },
     Scanning {
         path: String,
         done: usize,
@@ -266,6 +279,7 @@ impl Default for App {
             open_dialog: None,
             open_focus: false,
             open_error: None,
+            style_applied: false,
         }
     }
 }
@@ -321,6 +335,12 @@ impl App {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        // 字号 / 间距 / 状态色只在第一次拿到 Context 时应用一次；
+        // 深色与浅色两套样式都会被改写（见 style::apply）。
+        if !self.style_applied {
+            style::apply(ui.ctx());
+            self.style_applied = true;
+        }
         if ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
@@ -348,6 +368,7 @@ impl App {
         self.advance_search(ui.ctx());
 
         self.toolbar(ui);
+        self.readonly_banner(ui);
         self.search_bar(ui);
         self.save_notice_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
@@ -541,7 +562,7 @@ impl App {
                     }
                 });
                 if let Some(err) = &self.save_as_error {
-                    ui.colored_label(ERR_COLOR, err);
+                    ui.colored_label(err_color(ui), err);
                 }
             });
         self.save_as = Some(path.clone());
@@ -623,9 +644,9 @@ impl App {
             };
             let read_only = doc.read_only();
             let msg = if matches!(self.ext.as_str(), "xls" | "ods") {
-                "该格式暂不支持保存，可以查看或用其他工具转换".to_string()
+                "只读：xls / ods 格式暂不支持保存，内容仍可查看、搜索、跳转。\n如需修改，请先用 Excel 等工具转为 csv 或 xlsx。".to_string()
             } else if read_only {
-                "文件较大，已以只读方式打开，不能保存".to_string()
+                "只读：文件超过 20 万行或 50 MB，已以只读方式打开，不能保存。\n内容仍可查看、搜索、跳转。".to_string()
             } else {
                 // 没有改动：Ctrl+S 是空操作（不重写文件、不产生备份）
                 return;
@@ -667,29 +688,46 @@ impl App {
         // 底部面板首帧按 interact_size 定高，内容多时会被裁；显式给一个够高的
         // min_size，再 request_repaint 一次，保证 warnings 立刻逐条可见。
         // 面板最多占窗口 40%：warnings 再多也不能把表格挤没，超出部分在面板内滚动
-        let max_height = (ui.available_height() * 0.40).max(80.0);
-        let mut rows = 2 + usize::from(notice.info.is_some());
+        let max_height = (ui.available_height() * 0.40).max(96.0);
+        let mut rows = 2; // 主行 + 「知道了」
         if notice.error.is_some() {
+            rows += 2; // 原因行 + 「改动仍在」建议行
+        }
+        if notice.info.is_some() {
             rows += 1;
         }
         if !notice.warnings.is_empty() {
-            rows += 1; // 「保存提示：」标题
+            rows += 1; // 「保存提示」标题
         }
-        let base_height = 12.0 + 22.0 * rows as f32;
-        let warn_height =
-            (notice.warnings.len() as f32 * 22.0).min((max_height - base_height).max(0.0));
+        let base_height = style::notice_min_height(rows);
+        let warn_height = (notice.warnings.len() as f32 * style::NOTICE_LINE_H)
+            .min((max_height - base_height).max(0.0));
         let min_height = (base_height + warn_height).min(max_height);
         let mut dismiss = false;
         let mut save_as_clicked = false;
+        let dark = ui.visuals().dark_mode;
+        // 保存失败整条面板染成错误色底：这是用户最需要看见的状态。
+        let fill = if notice.error.is_some() {
+            style::error_card_fill(dark)
+        } else {
+            ui.visuals().panel_fill
+        };
+        let frame = style::panel_frame(ui.style()).fill(fill);
         egui::Panel::bottom("save_notice")
+            .frame(frame)
             .min_size(min_height)
             .show(ui, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(style::SPACE_XS);
                 match &notice.error {
                     Some(err) => {
-                        ui.colored_label(ERR_COLOR, format!("保存失败：{err}"));
                         ui.horizontal(|ui| {
-                            ui.label("原有改动仍保留在界面上，可重试（Ctrl+S）；或另存到别处：");
+                            ui.colored_label(err_color(ui), style::dialog_title("保存失败"));
+                            ui.label(style::body_text(err));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(style::body_text(
+                                "原有改动仍保留，可重试（Ctrl+S），或另存为：",
+                            ));
                             if ui.button("另存为…").clicked() {
                                 save_as_clicked = true;
                             }
@@ -697,7 +735,8 @@ impl App {
                     }
                     None => {
                         ui.horizontal(|ui| {
-                            ui.label(format!("已保存：{}", notice.target.display()));
+                            ui.colored_label(style::ok(dark), style::dialog_title("已保存"));
+                            ui.label(style::status_text(ui, notice.target.display().to_string()));
                             if let Some(backup) = &notice.backup {
                                 ui.weak(format!("（备份 {}）", backup.display()));
                             }
@@ -705,16 +744,16 @@ impl App {
                     }
                 }
                 if let Some(info) = &notice.info {
-                    ui.colored_label(WARN_COLOR, info);
+                    ui.colored_label(warn_color(ui), info);
                 }
                 if !notice.warnings.is_empty() {
-                    ui.label("保存提示：");
+                    ui.label(egui::RichText::new("保存提示").strong());
                     egui::ScrollArea::vertical()
                         .id_salt("save_warnings")
-                        .max_height(warn_height.max(22.0))
+                        .max_height(warn_height.max(style::NOTICE_LINE_H))
                         .show(ui, |ui| {
                             for warning in &notice.warnings {
-                                ui.colored_label(WARN_COLOR, format!("• {warning}"));
+                                ui.colored_label(warn_color(ui), format!("• {warning}"));
                             }
                         });
                 }
@@ -1133,14 +1172,14 @@ impl App {
     /// 只读时尝试编辑：给出具体中文原因（REQ-065 / REQ-070）。
     fn show_edit_blocked(&mut self) {
         let msg = if matches!(self.ext.as_str(), "xls" | "ods") {
-            "该格式暂不支持保存，可以查看或用其他工具转换".to_string()
+            "只读：xls / ods 格式暂不支持保存，内容仍可查看、搜索、跳转。\n如需修改，请先用 Excel 等工具转为 csv 或 xlsx。".to_string()
         } else if self
             .doc
             .as_ref()
             .map(|doc| doc.read_only())
             .unwrap_or(false)
         {
-            "文件较大，已以只读方式打开，不能编辑".to_string()
+            "只读：文件超过 20 万行或 50 MB，已按只读方式打开，不能编辑。\n内容仍可查看、搜索、跳转。".to_string()
         } else {
             return;
         };
@@ -1383,7 +1422,7 @@ impl App {
                     }
                 });
                 if let Some(err) = &self.open_error {
-                    ui.colored_label(ERR_COLOR, err);
+                    ui.colored_label(err_color(ui), err);
                 }
             });
         self.open_dialog = Some(path.clone());
@@ -1482,7 +1521,7 @@ impl App {
                     }
                 }
                 if let Some(err) = &dialog.error {
-                    ui.colored_label(ERR_COLOR, err);
+                    ui.colored_label(err_color(ui), err);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1636,7 +1675,9 @@ impl App {
         let mut prev = false;
         let mut query_changed = false;
         let mut case_changed = false;
-        egui::Panel::top("search_bar").show(ui, |ui| {
+        let frame = style::panel_frame(ui.style());
+        let dark = ui.visuals().dark_mode;
+        egui::Panel::top("search_bar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("搜索");
                 let resp = ui.add(
@@ -1664,22 +1705,44 @@ impl App {
                 ui.checkbox(&mut self.search_current_col, "仅当前列");
                 ui.separator();
                 if self.search.is_scanning() {
-                    ui.label(format!(
-                        "搜索中… {}/{}",
-                        self.search.scanned_rows(),
-                        self.search.total_rows()
+                    ui.label(style::status_text(
+                        ui,
+                        format!(
+                            "搜索中… {}/{}",
+                            self.search.scanned_rows(),
+                            self.search.total_rows()
+                        ),
                     ));
+                } else if self.search.count() == 0 && !self.search_input.trim().is_empty() {
+                    // 没结果时不要只说「第 0 / 共 0 个」，要把关键字和扫描范围讲清楚
+                    ui.colored_label(
+                        style::warning(dark),
+                        format!(
+                            "没有找到「{}」，共 {} 行",
+                            self.search_input.trim(),
+                            self.search.total_rows()
+                        ),
+                    );
                 } else {
-                    ui.label(format!(
-                        "第 {} / 共 {} 个",
-                        self.search.current_index(),
-                        self.search.count()
+                    ui.label(style::status_text(
+                        ui,
+                        format!(
+                            "第 {} / 共 {} 个",
+                            self.search.current_index(),
+                            self.search.count()
+                        ),
                     ));
                 }
-                if ui.button("上一个").clicked() {
+                if ui
+                    .add_enabled(self.search.count() > 0, egui::Button::new("上一个"))
+                    .clicked()
+                {
                     prev = true;
                 }
-                if ui.button("下一个").clicked() {
+                if ui
+                    .add_enabled(self.search.count() > 0, egui::Button::new("下一个"))
+                    .clicked()
+                {
                     next = true;
                 }
                 if ui.button("关闭").clicked() {
@@ -1717,7 +1780,8 @@ impl App {
         let mut clear_filters = false;
         let mut open_clicked = false;
         let mut clear_sort = false;
-        egui::Panel::top("toolbar").show(ui, |ui| {
+        let frame = style::panel_frame(ui.style());
+        egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("csv-reader");
                 if ui.button("打开文件…").clicked() {
@@ -1726,16 +1790,24 @@ impl App {
                 ui.separator();
                 match &self.doc {
                     Some(d) => {
-                        ui.label(d.path().display().to_string());
+                        ui.label(style::status_text(ui, d.path().display().to_string()));
+                        // 标题栏的 `*` 是操作系统画的、改不了颜色；
+                        // 应用内再给一个同语义的状态点，用户不必去找标题栏。
+                        if self.is_dirty() {
+                            ui.colored_label(style::dirty(ui.visuals().dark_mode), "● 未保存");
+                        }
                         ui.separator();
                         match d.scan() {
                             // 后台解析期间 row_count() 还没定，不要显示误导性的 0 行
                             ScanState::Scanning { done, total } => {
-                                ui.label(format!("解析中 {done} / {total}"));
+                                ui.label(style::status_text(
+                                    ui,
+                                    format!("解析中 {done} / {total}"),
+                                ));
                             }
                             // 失败时也不显示「0 行」，那是假数据
                             ScanState::Failed(_) => {
-                                ui.colored_label(ERR_COLOR, "解析失败（原因见下方）");
+                                ui.colored_label(err_color(ui), "解析失败（原因见下方）");
                             }
                             _ => {
                                 let rows = self.display_row_count();
@@ -1744,21 +1816,25 @@ impl App {
                                 } else {
                                     format!("{rows} 行")
                                 };
-                                ui.label(format!(
-                                    "{} × {} 列 · {} · 打开 {:.0} ms",
-                                    rows_text,
-                                    d.col_count(),
-                                    d.encoding(),
-                                    self.open_ms
+                                ui.label(style::status_text(
+                                    ui,
+                                    format!(
+                                        "{} × {} 列 · {} · 打开 {:.0} ms",
+                                        rows_text,
+                                        d.col_count(),
+                                        d.encoding(),
+                                        self.open_ms
+                                    ),
                                 ));
-                                if d.read_only() {
-                                    ui.colored_label(WARN_COLOR, "只读");
-                                }
                             }
                         }
                     }
                     None => {
-                        ui.label("没有打开的文件");
+                        if self.error.is_some() {
+                            ui.colored_label(err_color(ui), "打开失败（原因见下方）");
+                        } else {
+                            ui.label(style::status_text(ui, "没有打开的文件"));
+                        }
                     }
                 }
             });
@@ -1786,10 +1862,8 @@ impl App {
                 {
                     append_clicked = true;
                 }
-                if self.filters.is_active() {
-                    if ui.button("清除筛选").clicked() {
-                        clear_filters = true;
-                    }
+                if self.filters.is_active() && ui.button("清除筛选").clicked() {
+                    clear_filters = true;
                 }
                 if let Some(sort) = self.sort {
                     let name = self
@@ -1797,29 +1871,28 @@ impl App {
                         .get(sort.col)
                         .cloned()
                         .unwrap_or_default();
-                    ui.label(format!(
-                        "排序：{name} {}",
-                        if sort.desc { "降序" } else { "升序" }
+                    ui.label(style::status_text(
+                        ui,
+                        format!("排序：{name} {}", if sort.desc { "降序" } else { "升序" }),
                     ));
                     if ui.button("清除排序").clicked() {
                         clear_sort = true;
                     }
                 }
                 if self.filters.is_active() || self.sort.is_some() {
-                    ui.label(format!(
-                        "视图 {} / 共 {} 行",
-                        self.display_row_count(),
-                        self.total_display_rows()
+                    ui.label(style::status_text(
+                        ui,
+                        format!(
+                            "视图 {} / 共 {} 行",
+                            self.display_row_count(),
+                            self.total_display_rows()
+                        ),
                     ));
                 }
                 if let Some(msg) = &self.config_warn {
-                    ui.colored_label(WARN_COLOR, msg);
+                    ui.colored_label(warn_color(ui), msg);
                 }
             });
-
-            if let Some(err) = &self.error {
-                ui.colored_label(ERR_COLOR, err);
-            }
         });
         if open_clicked {
             self.open_dialog = Some(String::new());
@@ -1846,6 +1919,34 @@ impl App {
         }
     }
 
+    /// 只读提示条：说清「为什么只读」，而不是在工具栏挂一个「只读」了事。
+    /// 只读原因与 core 的阈值保持一致（REQ-065：20 万行 / 50 MB；REQ-070：xls/ods）。
+    fn readonly_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if !doc.read_only() || self.is_scanning() || self.is_scan_failed() {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let why = if matches!(self.ext.as_str(), "xls" | "ods") {
+            "该格式（xls / ods）暂不支持保存"
+        } else {
+            "文件超过 20 万行或 50 MB，已按只读打开以避免卡顿"
+        };
+        let frame = style::panel_frame(ui.style()).fill(style::warn_card_fill(dark));
+        egui::Panel::top("readonly_banner")
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(style::warning(dark), "只读");
+                    ui.label(style::body_text(format!(
+                        "{why}。内容仍可查看、搜索、跳转，改动不会写回文件。"
+                    )));
+                });
+            });
+    }
+
     fn persist_prefs(&mut self) {
         self.prefs.set_header(&self.ext, self.header_row);
         self.prefs.freeze_first_col = self.table.freeze_first;
@@ -1854,7 +1955,12 @@ impl App {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         let scan = match self.doc.as_ref() {
-            None => ScanUi::Blank,
+            None => match &self.error {
+                Some(error) => ScanUi::OpenFailed {
+                    error: error.clone(),
+                },
+                None => ScanUi::Blank,
+            },
             Some(d) => match d.scan() {
                 ScanState::Scanning { done, total } => ScanUi::Scanning {
                     path: d.path().display().to_string(),
@@ -1872,6 +1978,7 @@ impl App {
 
         match scan {
             ScanUi::Blank => self.blank_state(ui),
+            ScanUi::OpenFailed { error } => self.error_state(ui, "无法打开文件", None, &error),
             ScanUi::Scanning { path, done, total } => {
                 let mut cancel = false;
                 ui.vertical_centered(|ui| {
@@ -1906,11 +2013,7 @@ impl App {
                 self.cancel_requested = true;
             }
             ScanUi::Failed { path, error } => {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(80.0);
-                    ui.colored_label(ERR_COLOR, format!("无法解析 {path}"));
-                    ui.colored_label(ERR_COLOR, error);
-                });
+                self.error_state(ui, "无法解析这个文件", Some(&path), &error)
             }
             ScanUi::Ready => {
                 self.draw_table(ui);
@@ -1939,13 +2042,26 @@ impl App {
         let row_count = doc.row_count();
         let ncols = doc.col_count();
         if ncols == 0 || row_count == 0 {
-            ui.label("文件没有可显示的内容");
+            ui.vertical_centered(|ui| {
+                ui.add_space(style::SPACE_XL * 2.0);
+                ui.label(style::empty_title("文件里没有可显示的内容"));
+                ui.add_space(style::SPACE_S);
+                ui.label(style::body_text(
+                    "文件可能是空的，或只有空行。请确认内容后重新打开。",
+                ));
+            });
             return;
         }
         let rows = self.display_row_count();
         if rows == 0 {
             // 表头仍然要显示，只是没有数据行（REQ-021）
-            ui.label("文件只有表头，没有数据行");
+            ui.horizontal(|ui| {
+                ui.add_space(style::SPACE_S);
+                ui.label(style::status_text(
+                    ui,
+                    "文件只有表头，没有数据行；可用工具栏「追加行」开始录入。",
+                ));
+            });
         }
         if self.edit.dimensions() != (rows, ncols) {
             self.edit.set_dimensions(rows, ncols);
@@ -2020,7 +2136,7 @@ impl App {
             egui::TextEdit::singleline(&mut self.edit_text)
                 .id_salt("cell_editor")
                 .desired_width(rect.width())
-                .font(egui::FontId::monospace(12.0))
+                .font(style::cell_font())
                 .frame(egui::Frame::NONE),
         );
         if self.edit_focus {
@@ -2076,7 +2192,7 @@ impl App {
                     }
                 });
                 if let Some(e) = &self.goto.row_error {
-                    ui.colored_label(ERR_COLOR, e);
+                    ui.colored_label(err_color(ui), e);
                 }
 
                 ui.horizontal(|ui| {
@@ -2094,7 +2210,7 @@ impl App {
                     }
                 });
                 if let Some(e) = &self.goto.col_error {
-                    ui.colored_label(ERR_COLOR, e);
+                    ui.colored_label(err_color(ui), e);
                 }
 
                 ui.separator();
@@ -2310,14 +2426,95 @@ impl App {
     /// 空白状态：必须有一个能点的「打开文件」入口（REQ-011）。
     fn blank_state(&mut self, ui: &mut egui::Ui) {
         let mut open = false;
+        let dark = ui.visuals().dark_mode;
         ui.vertical_centered(|ui| {
-            ui.add_space(120.0);
-            ui.heading("csv-reader");
-            ui.label("没有打开的文件");
-            if ui.button("打开文件…").clicked() {
-                open = true;
-            }
-            ui.label("也可以把文件路径作为命令行参数，或把 csv 放到 exe 同目录并命名为 sample.csv");
+            ui.add_space(96.0);
+            let frame = egui::Frame::new()
+                .fill(style::card_fill(dark))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                ))
+                .corner_radius(egui::CornerRadius::same(style::RADIUS_CARD))
+                .inner_margin(egui::Margin::same(style::SPACE_XL as i8));
+            frame.show(ui, |ui| {
+                ui.set_min_width(420.0);
+                ui.vertical(|ui| {
+                    ui.label(style::empty_title("没有打开的文件"));
+                    ui.add_space(style::SPACE_S);
+                    ui.label(style::body_text(
+                        "支持 csv、tsv、txt、xlsx、xls、ods 六种格式。",
+                    ));
+                    ui.label(style::body_text(
+                        "打开后可以搜索、跳转、筛选，并做少量修改。",
+                    ));
+                    ui.add_space(style::SPACE_XL);
+                    if ui
+                        .add(egui::Button::new("打开文件…").min_size(egui::vec2(160.0, 36.0)))
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                    ui.add_space(style::SPACE_M);
+                    ui.label(
+                        egui::RichText::new("也可以把文件路径作为命令行参数传给 csv-reader。")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            });
+        });
+        if open {
+            self.open_dialog = Some(String::new());
+            self.open_focus = true;
+            self.open_error = None;
+        }
+    }
+
+    /// 错误状态：标题 + core 的中文原因 + 可能原因与下一步动作。
+    /// 解析失败（有 Doc）与打开失败（无 Doc）共用，避免两处各写一套文案。
+    fn error_state(&mut self, ui: &mut egui::Ui, title: &str, path: Option<&str>, error: &str) {
+        let dark = ui.visuals().dark_mode;
+        let mut open = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(style::SPACE_XL * 3.0);
+            let stroke = egui::Stroke::new(
+                1.0,
+                style::mix(style::error_card_fill(dark), style::error(dark), 0.55),
+            );
+            let frame = egui::Frame::new()
+                .fill(style::error_card_fill(dark))
+                .stroke(stroke)
+                .corner_radius(egui::CornerRadius::same(style::RADIUS_CARD))
+                .inner_margin(egui::Margin::same(style::SPACE_L as i8));
+            frame.show(ui, |ui| {
+                ui.set_max_width(560.0);
+                ui.vertical(|ui| {
+                    ui.label(style::empty_title(title).color(style::error(dark)));
+                    if let Some(path) = path {
+                        ui.add_space(style::SPACE_XS);
+                        ui.label(style::status_text(ui, format!("文件：{path}")));
+                    }
+                    ui.add_space(style::SPACE_S);
+                    ui.label(
+                        egui::RichText::new(error)
+                            .font(egui::FontId::proportional(style::FONT_ERROR))
+                            .color(style::error(dark)),
+                    );
+                    ui.add_space(style::SPACE_M);
+                    ui.label(egui::RichText::new("可能的原因").strong());
+                    ui.label(style::body_text("• 文件已损坏，或不是有效的表格文件；"));
+                    ui.label(style::body_text("• 文件正被 Excel / WPS 等程序占用；"));
+                    ui.label(style::body_text("• 扩展名与实际格式不一致。"));
+                    ui.add_space(style::SPACE_S);
+                    ui.label(style::body_text(
+                        "建议：关闭占用程序后重试，或用 Excel 打开后另存为 csv 再试。",
+                    ));
+                    ui.add_space(style::SPACE_M);
+                    if ui.button("打开其他文件…").clicked() {
+                        open = true;
+                    }
+                });
+            });
         });
         if open {
             self.open_dialog = Some(String::new());
